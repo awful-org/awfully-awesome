@@ -4,6 +4,7 @@ import {
   partyWatchedBy,
   syncResponder,
   syncResponderFor,
+  PLAYLIST_BATCH,
   playlistIdFromUrl,
   QUEUE_CAP,
   reduce,
@@ -86,6 +87,7 @@ describe("music reducer", () => {
       currentIndex: 0,
       playing: true,
       position: 0,
+      cue: 0,
       activity: [],
       activitySeq: 0,
       loop: "off",
@@ -724,32 +726,70 @@ describe("host refresh resync", () => {
     expect(synced.syncResponse?.targetDid).toBe("did:Alice");
   });
 
-  it("still refuses a sync from a member who is not the responder", () => {
+  it("lets another member answer when the first in line has not, once", () => {
     let s = party();
     s = update(s, { action: "join" }, "Bob");
     s = update(s, { action: "join" }, "Carol");
-    s = update(s, {
-      action: "resync",
-      requestId: "owner-refresh-2",
-      requesterDid: "did:Alice",
+    s = update(s, { action: "resync", requestId: "owner-refresh-2", requesterDid: "did:Alice" });
+    const answer = (position: number) => ({
+      action: "sync", index: 0, position, playing: true, atMs: 1700000000000,
+      requestId: "owner-refresh-2", targetDid: "did:Alice",
     });
-    // Owner is a valid responder for Bob/Carol requests but not for their
-    // own; and Carol cannot impersonate the responder for Alice's request
-    // (owner-preferred picks... owner excluded, so first other: Bob).
-    const fromCarol = update(
-      s,
-      {
-        action: "sync",
-        index: 0,
-        position: 55,
-        playing: true,
-        atMs: 1700000000000,
-        requestId: "owner-refresh-2",
-        targetDid: "did:Alice",
-      },
-      "Carol"
-    );
-    expect(fromCarol.position).not.toBe(55);
+    // Never the one who asked.
+    expect(update(s, answer(1), "Alice")).toBe(s);
+    const answered = update(s, answer(55), "Carol");
+    expect(answered.position).toBe(55);
+    // Nobody else's player is told to move for it.
+    expect(answered.cue).toBe(s.cue);
+    // The request is closed: a late second answer changes nothing.
+    expect(update(answered, answer(99), "Carol")).toBe(answered);
+  });
+});
+
+describe("playback starts over when it should", () => {
+  const ranOut = () => update(party(), { action: "skip" });
+
+  it("plays what is added once the queue has run out", () => {
+    expect(ranOut().currentIndex).toBeNull();
+    expect(update(ranOut(), { action: "add", videoId: second })).toMatchObject({
+      currentIndex: 1, playing: true, position: 0,
+    });
+    expect(update(ranOut(), { action: "select", index: 0 })).toMatchObject({ currentIndex: 0, playing: true });
+    // Picking another track in a paused party leaves it paused.
+    const paused = update(party(), { action: "pause", position: 5 });
+    expect(update(paused, { action: "select", index: 0 }).playing).toBe(false);
+  });
+
+  it("restarts a looping track once, however many players report its end", () => {
+    const looping = update(party(), { action: "loop", mode: "track" });
+    const ended = { action: "ended", index: 0, cue: looping.cue };
+    const again = update(looping, ended);
+    expect(again.cue).toBe(looping.cue + 1);
+    expect(update(again, ended)).toBe(again);
+  });
+
+  it("goes back to the start of a track nobody ever sought in", () => {
+    const s = party();
+    expect(update(s, { action: "seek", position: 0 }).cue).toBe(s.cue + 1);
+  });
+
+  it("takes a whole playlist in two updates", () => {
+    const ids = Array.from({ length: QUEUE_CAP }, (_, i) => String(i).padStart(11, "0"));
+    let s = initialState({ playlistId: "PL1234567890", ownerDid: "did:Alice" });
+    for (let i = 0; i < ids.length; i += PLAYLIST_BATCH)
+      s = update(s, {
+        action: "resolve-playlist", playlistId: "PL1234567890",
+        videoIds: ids.slice(i, i + PLAYLIST_BATCH), done: i + PLAYLIST_BATCH >= ids.length,
+      });
+    expect(s.queue).toEqual(ids);
+    expect(s).toMatchObject({ currentIndex: 0, playing: true, playlistRequests: [] });
+  });
+
+  it("ends for any member who saw the host go, not only the first in line", () => {
+    let s = update(party(), { action: "join" }, "Bob");
+    s = update(s, { action: "join" }, "Carol");
+    expect(update(s, { action: "host-left" }, "Dave")).toBe(s);
+    expect(update(s, { action: "host-left" }, "Carol").closed).toBe(true);
   });
 });
 
@@ -779,5 +819,11 @@ describe("partyWatchedBy", () => {
     ];
     expect(partyWatchedBy(cards, "did:me")).toBeNull();
     expect(partyWatchedBy([], "did:me")).toBeNull();
+  });
+
+  it("skips a party that was never closed but nobody is in any more", () => {
+    const cards = [{ id: "live", state: party("did:me") }, { id: "stale", state: party("did:me") }];
+    expect(partyWatchedBy(cards, "did:me", (id) => id === "live")).toBe("live");
+    expect(partyWatchedBy(cards, "did:me", () => false)).toBeNull();
   });
 });

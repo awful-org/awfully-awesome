@@ -7,7 +7,7 @@ export const manifest: PluginManifest = {
   icon: "lucide:music",
   author: "Gustavo Walk",
   license: "MIT",
-  version: "1.3.1",
+  version: "1.4.0",
   repository: "https://github.com/awful-org/awfully-awesome",
   apiVersion: 1,
   commands: [

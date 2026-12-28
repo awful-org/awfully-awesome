@@ -39,6 +39,12 @@ export interface MusicState {
   tickAtMs: number | null;
   /** Whose clock tickAtMs is on (ctx.senderDid, host-verified). */
   tickBy: string | null;
+  /**
+   * Goes up each time playback is deliberately put somewhere: a new track, a
+   * restart, play, pause, a seek. Players act on this rather than on
+   * `position`: restarting a track nobody ever sought in goes from 0 to 0.
+   */
+  cue: number;
   activity: Activity[];
   /** Total activity entries EVER, monotonic. The array itself is capped
    *  (only the tail is rendered), so length cannot be used as a "something
@@ -87,15 +93,18 @@ export function videoIdFromUrl(input: string): string | null {
 /**
  * The open party `selfDid` is watching among this room's cards, newest
  * first - where `/play` queues instead of starting another party. Null when
- * they are in none, and then `/play` starts one as it always did.
+ * they are in none, and then `/play` starts one as it always did. `isLive`
+ * leaves out a party that was never closed but nobody is in any more: its
+ * card still lists its host, and a link queued there played for no one.
  */
 export function partyWatchedBy(
   cards: ReadonlyArray<{ id: string; state?: unknown }>,
-  selfDid: string
+  selfDid: string,
+  isLive: (cardId: string, party: MusicState) => boolean = () => true
 ): string | null {
   for (let i = cards.length - 1; i >= 0; i--) {
     const music = cards[i].state as MusicState | undefined;
-    if (music && !music.closed && music.members.has(selfDid)) return cards[i].id;
+    if (music && !music.closed && music.members.has(selfDid) && isLive(cards[i].id, music)) return cards[i].id;
   }
   return null;
 }
@@ -209,6 +218,7 @@ export function initialState(cardData: unknown): MusicState {
     position: 0,
     tickAtMs: null,
     tickBy: null,
+    cue: 0,
     activity: [],
     activitySeq: 0,
     loop: "off",
@@ -268,6 +278,10 @@ const ACTIVITY_CAP = 16;
  * DOM on every client.
  */
 export const QUEUE_CAP = 200;
+/** Track ids one resolve-playlist update may carry: a whole playlist is two
+ *  updates, well inside the host's cap on updates per person (20 per 10 s),
+ *  which cut playlists short when they went out two tracks at a time. */
+export const PLAYLIST_BATCH = 100;
 /** Pending playlist imports; more than a couple queued is a stuck resolver. */
 const PLAYLIST_REQUEST_CAP = 3;
 
@@ -284,28 +298,33 @@ function withActivity(
   return { ...state, activity, activitySeq: state.activitySeq + 1 };
 }
 
+/** A new track, or the same one from the top. */
+function fromTheTop(music: MusicState): MusicState {
+  return { ...music, position: 0, tickAtMs: null, tickBy: null, cue: music.cue + 1 };
+}
+
 function nextTrack(music: MusicState): MusicState {
   if (music.currentIndex === null) return music;
   if (music.loop === "track")
-    return { ...music, position: 0, tickAtMs: null, tickBy: null };
+    return fromTheTop(music);
   const next = music.currentIndex + 1;
   if (next < music.queue.length)
-    return { ...music, currentIndex: next, position: 0, tickAtMs: null, tickBy: null };
+    return { ...fromTheTop(music), currentIndex: next };
   return music.loop === "queue" && music.queue.length
-    ? { ...music, currentIndex: 0, position: 0, tickAtMs: null, tickBy: null }
-    : { ...music, currentIndex: null, playing: false, position: 0, tickAtMs: null, tickBy: null };
+    ? { ...fromTheTop(music), currentIndex: 0 }
+    : { ...fromTheTop(music), currentIndex: null, playing: false };
 }
 
 function previousTrack(music: MusicState): MusicState {
   if (music.currentIndex === null) return music;
   if (music.loop === "track")
-    return { ...music, position: 0, tickAtMs: null, tickBy: null };
+    return fromTheTop(music);
   const previous = music.currentIndex - 1;
   if (previous >= 0)
-    return { ...music, currentIndex: previous, position: 0, tickAtMs: null, tickBy: null };
+    return { ...fromTheTop(music), currentIndex: previous };
   return music.loop === "queue" && music.queue.length
-    ? { ...music, currentIndex: music.queue.length - 1, position: 0, tickAtMs: null, tickBy: null }
-    : { ...music, position: 0, tickAtMs: null, tickBy: null };
+    ? { ...fromTheTop(music), currentIndex: music.queue.length - 1 }
+    : fromTheTop(music);
 }
 
 export function reduce(
@@ -333,10 +352,10 @@ export function reduce(
             null
           );
     case "host-left": {
-      const observers = [...music.members.keys()].filter(
-        (did) => did !== music.ownerDid
-      );
-      return !music.members.has(ctx.senderDid) || observers[0] !== ctx.senderDid
+      // Any member may report it: only the first in line used to count, and
+      // the party never ended when that one had left too, or had no party
+      // surface on screen to notice.
+      return !music.members.has(ctx.senderDid) || ctx.senderDid === music.ownerDid
         ? music
         : withActivity(
             { ...music, playing: false, closed: true },
@@ -395,14 +414,17 @@ export function reduce(
     case "sync": {
       // A targeted response is judged against ITS request's responder, so a
       // non-owner can answer the owner's own refresh resync.
-      const expectedResponder =
-        typeof data.requestId === "string" &&
-        music.syncRequest &&
-        data.requestId === music.syncRequest.id
-          ? syncResponderFor(music, music.syncRequest.requesterDid)
-          : syncResponder(music);
+      // Any other member may answer a request still open: the one first in
+      // line may not be playing the party right now (see the backup answer
+      // in the surfaces), and the first answer closes the request.
+      const answersRequest =
+        !!music.syncRequest && data.requestId === music.syncRequest.id;
+      const maySync = answersRequest
+        ? music.members.has(ctx.senderDid) &&
+          ctx.senderDid !== music.syncRequest!.requesterDid
+        : ctx.senderDid === syncResponder(music);
       if (
-        ctx.senderDid !== expectedResponder ||
+        !maySync ||
         !validIndex(data.index, music.queue) ||
         !validPosition(data.position) ||
         typeof data.playing !== "boolean" ||
@@ -425,6 +447,12 @@ export function reduce(
         position: data.position,
         playing: data.playing,
         ...tickOf(data, ctx),
+        // Where the party already is, for the one who asked. The others are
+        // there: moving them too made everyone stutter at every join.
+        cue:
+          data.index !== music.currentIndex || data.playing !== music.playing
+            ? music.cue + 1
+            : music.cue,
         syncRequest: targeted ? undefined : music.syncRequest,
         syncResponse: targeted,
       };
@@ -474,14 +502,14 @@ export function reduce(
         return { ...music, playlistRequests: music.playlistRequests.slice(1) };
       const videoIds = data.videoIds
         .filter(validVideoId)
-        .slice(0, Math.min(2, room));
+        .slice(0, Math.min(PLAYLIST_BATCH, room));
       if (!videoIds.length) return music;
       const playlistRequests =
         data.done || room <= videoIds.length
           ? music.playlistRequests.slice(1)
           : music.playlistRequests;
       return {
-        ...music,
+        ...(music.currentIndex === null ? fromTheTop(music) : music),
         playlistRequests,
         queue: [...music.queue, ...videoIds],
         currentIndex:
@@ -516,7 +544,12 @@ export function reduce(
     case "select": {
       if (!validIndex(data.index, music.queue)) return music;
       return withActivity(
-        { ...music, currentIndex: data.index, position: 0, tickAtMs: null, tickBy: null },
+        {
+          ...fromTheTop(music),
+          currentIndex: data.index,
+          // Picking a track after the queue ran out starts it.
+          playing: music.currentIndex === null ? true : music.playing,
+        },
         ctx,
         "selected",
         music.queue[data.index]
@@ -530,13 +563,24 @@ export function reduce(
     case "ended": {
       if (data.index !== music.currentIndex || music.currentIndex === null)
         return music;
+      // Every listener's player reports the end. The index alone cannot tell
+      // the second report from the first when the track starts over.
+      if (data.cue !== undefined && data.cue !== music.cue) return music;
       return nextTrack(music);
     }
     case "add": {
       if (!validVideoId(data.videoId) || music.queue.length >= QUEUE_CAP)
         return music;
+      // With nothing playing - the queue ran out, or was emptied - what was
+      // just added starts.
+      const idle = music.currentIndex === null;
       return withActivity(
-        { ...music, queue: [...music.queue, data.videoId] },
+        {
+          ...(idle ? fromTheTop(music) : music),
+          queue: [...music.queue, data.videoId],
+          currentIndex: idle ? music.queue.length : music.currentIndex,
+          playing: idle ? true : music.playing,
+        },
         ctx,
         "added",
         data.videoId
@@ -555,6 +599,7 @@ export function reduce(
       // unrelated queue edit.
       let tickAtMs = music.tickAtMs;
       let tickBy = music.tickBy;
+      let cue = music.cue;
 
       if (currentIndex === data.index) {
         currentIndex =
@@ -563,12 +608,13 @@ export function reduce(
         position = 0;
         tickAtMs = null;
         tickBy = null;
+        cue += 1;
       } else if (currentIndex !== null && currentIndex > data.index) {
         currentIndex -= 1;
       }
 
       return withActivity(
-        { ...music, queue, currentIndex, playing, position, tickAtMs, tickBy },
+        { ...music, queue, currentIndex, playing, position, tickAtMs, tickBy, cue },
         ctx,
         "removed",
         removedVideoId
@@ -594,7 +640,7 @@ export function reduce(
         return music;
       if (music.playing && music.position === data.position) return music;
       return withActivity(
-        { ...music, playing: true, position: data.position, ...tickOf(data, ctx) },
+        { ...music, playing: true, position: data.position, ...tickOf(data, ctx), cue: music.cue + 1 },
         ctx,
         "played",
         music.queue[music.currentIndex]
@@ -605,7 +651,7 @@ export function reduce(
         return music;
       if (!music.playing && music.position === data.position) return music;
       return withActivity(
-        { ...music, playing: false, position: data.position, ...tickOf(data, ctx) },
+        { ...music, playing: false, position: data.position, ...tickOf(data, ctx), cue: music.cue + 1 },
         ctx,
         "paused",
         music.queue[music.currentIndex]
@@ -614,9 +660,8 @@ export function reduce(
     case "seek": {
       if (music.currentIndex === null || !validPosition(data.position))
         return music;
-      if (music.position === data.position) return music;
       return withActivity(
-        { ...music, position: data.position, ...tickOf(data, ctx) },
+        { ...music, position: data.position, ...tickOf(data, ctx), cue: music.cue + 1 },
         ctx,
         "seeked",
         music.queue[music.currentIndex]

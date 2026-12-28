@@ -11,6 +11,7 @@ import {
   videoIdFromUrl,
   type MusicState,
 } from "./logic";
+import { isAbandoned, isPartyOnScreen } from "./party-watch";
 
 export default definePlugin({
   manifest,
@@ -28,9 +29,31 @@ export default definePlugin({
     const s = cardState as MusicState | undefined;
     return !!s && !s.closed && s.members.has(selfDid);
   },
-  callTileActive: (cardState: unknown) => {
+  // Only while someone in the party is in the call: a party its members have
+  // all left used to keep its tile for good. Hosts from before `people`
+  // decide on the state alone.
+  callTileActive: (cardState: unknown, people?: { inCall: ReadonlySet<string>; joined: boolean }) => {
     const s = cardState as MusicState | undefined;
-    return !!s && !s.closed && s.queue.length > 0;
+    if (!s || s.closed || !s.queue.length) return false;
+    return !people || people.joined || [...s.members.keys()].some((did) => people.inCall.has(did));
+  },
+  onCallJoin: ({ cardId, cardState, host }: { cardId: string; cardState: unknown; host: HostApi }) => {
+    const s = cardState as MusicState | undefined;
+    if (s && isAbandoned(cardId, s, host))
+      host.sendUpdate(cardId, { action: "close" }).catch(() => {});
+  },
+  callTileMenu: ({ card, cardState, host }) => {
+    const s = cardState as MusicState | undefined;
+    if (!s || s.closed || s.ownerDid !== host.selfDid()) return [];
+    return [
+      {
+        id: "disband",
+        label: "Disband party",
+        icon: "lucide:circle-off",
+        danger: true,
+        run: () => host.sendUpdate(card.id, { action: "close" }),
+      },
+    ];
   },
   // The host renders these in the transmissions-style audience chip.
   callTileViewers: (cardState: unknown) => {
@@ -56,7 +79,11 @@ export default definePlugin({
       // Watching a party already: the link joins its queue, like adding it
       // from the queue panel, rather than closing the party for everyone to
       // start another. Anyone not in a party starts one as before.
-      const watching = partyWatchedBy(cards, host.selfDid());
+      const self = host.selfDid();
+      const online = new Set(host.peers().map((peer) => peer.did));
+      const watching = partyWatchedBy(cards, self, (id, party) =>
+        isPartyOnScreen(id) || [...party.members.keys()].some((did) => online.has(did))
+      );
       if (watching) {
         await host.sendUpdate(
           watching,

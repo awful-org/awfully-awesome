@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { untrack } from "svelte";
+  import { onMount, tick, untrack } from "svelte";
   import { LogIn } from "@lucide/svelte";
   import type { HostApi } from "$lib/plugins/api";
   import type { Message } from "$lib/transport/transport.svelte";
@@ -22,7 +22,6 @@
     publishLivePosition,
     registerPositionSource,
     parkHandoff,
-    handoffIsReadyToRelease,
     takeLiveRendererControl,
   } from "./tile-presence.svelte";
   import {
@@ -31,6 +30,7 @@
     setAudioVolume,
   } from "./audio-volume.svelte";
   import { cachedTitle, fetchTitle } from "./titles";
+  import { isPartyOnScreen, watchParty } from "./party-watch";
 
   interface Props {
     card: Message;
@@ -75,33 +75,35 @@
   // Where the party is RIGHT NOW per the tick, not where it was when the
   // tick was written. Recomputes when the state changes; between changes
   // the drift loop below keeps the player honest.
-  // Recomputed ONLY when the tick itself changes, never on unrelated state
-  // folds: music is a fresh object per fold, and a $derived reading
-  // Date.now() would mint a new projected value on every join or activity
-  // line - each one a changed position prop, each one a player seek.
-  // svelte-ignore state_referenced_locally -- seeded once; the effect below
-  // takes over. Seeding matters: effects run after mount, and the player is
-  // constructed with this prop's mount-time value.
-  let syncPosition = $state(untrack(() => music.position));
-  let lastTickKey = "";
-  $effect(() => {
-    const key = `${music.tickAtMs}|${music.tickBy}|${music.position}|${music.playing}|${music.currentIndex}`;
-    if (key === lastTickKey) return;
-    lastTickKey = key;
-    syncPosition =
+  function partyPosition(): number {
+    return (
       projectedTickPosition(
         stateTick(music),
         clockEstimateFor(music.tickBy),
         music.tickBy === selfDid,
         Date.now()
-      ) ?? music.position;
+      ) ?? music.position
+    );
+  }
+  // Where the player was last told to go. It moves only when `n` does, so
+  // telling it is always deliberate: the party moved (`music.cue`), or this
+  // surface took over from another at a known position. Letting go of a
+  // position never moves it, and small drift is the loop's below.
+  let aim = $state(untrack(() => ({ n: 0, position: partyPosition() })));
+  function aimAt(position: number) {
+    aim = { n: untrack(() => aim.n) + 1, position };
+  }
+  let lastCue = untrack(() => music.cue);
+  // Before the player updates: it would otherwise load the next video at the
+  // last one's position first.
+  $effect.pre(() => {
+    if (music.cue === lastCue) return;
+    lastCue = music.cue;
+    aimAt(untrack(partyPosition));
   });
   let playerLoading = $state(true);
   let activeResyncId = $state<string | null>(null);
-  // Consume a parked card position only once when this renderer takes over.
-  // Keeping peekHandoff() in the player prop would pin the iframe to the
-  // parked timestamp and prevent later shared seek actions from reaching it.
-  let handoffPosition = $state<number | null>(null);
+  // Take the card's position over only once, when this becomes the renderer.
   let handoffConsumed = $state(false);
   // Seeded from the current video; the effect below keeps it in step, so
   // this initial read is deliberately untracked.
@@ -109,7 +111,6 @@
   $effect(() => {
     if (current === handoffVideo) return;
     handoffVideo = current;
-    handoffPosition = null;
     playerLoading = true;
     activeResyncId = null;
   });
@@ -132,11 +133,18 @@
       requestId
     );
     playerLoading = true;
-    handoffPosition = takeover.position;
+    aimAt(takeover.position);
     // Every renderer switch gets an authoritative network position too. The
     // owner publishes its captured time; listeners ask the owner to answer.
     if (takeover.update.action === "resync") activeResyncId = requestId;
-    void send(takeover.update);
+    // The owner's says where the party is; saying it again when everyone is
+    // already there only makes their players jump.
+    if (
+      takeover.update.action === "resync" ||
+      music.tickAtMs === null ||
+      Math.abs(untrack(partyPosition) - takeover.position) > 3
+    )
+      void send(takeover.update);
     syncedJoinCount = music.activitySeq;
   });
   $effect(() => {
@@ -148,7 +156,7 @@
     )
       return;
     activeResyncId = null;
-    handoffPosition = music.position;
+    aimAt(untrack(partyPosition));
     if (response.duration > 0) {
       duration = response.duration;
       publishLiveDuration(response.duration);
@@ -255,6 +263,57 @@
     });
   });
 
+  // The member first in line for a request may not be playing the party at
+  // the moment - their card scrolled away, another room open. If theirs has
+  // not come after this long, anyone who is playing answers.
+  const BACKUP_ANSWER_MS = 3_000;
+  const openRequest = $derived(music.syncRequest?.id ?? null);
+  $effect(() => {
+    const id = openRequest;
+    if (!id || !joined) return;
+    const timer = window.setTimeout(() => {
+      const request = music.syncRequest;
+      if (request?.id !== id || request.requesterDid === selfDid || music.currentIndex === null) return;
+      void send({
+        action: "sync",
+        index: music.currentIndex,
+        position: player?.currentTime() ?? localPosition,
+        playing: music.playing,
+        duration,
+        atMs: Date.now(),
+        requestId: id,
+        targetDid: request.requesterDid,
+      });
+    }, BACKUP_ANSWER_MS);
+    return () => window.clearTimeout(timer);
+  });
+
+  onMount(() => {
+    const off = watchParty({
+      host,
+      cardId: card.id,
+      selfDid: () => selfDid,
+      party: () => music,
+      send: (data) => void send(data),
+    });
+    // Read here: the props are gone once this has unmounted.
+    const cardId = card.id;
+    const api = host;
+    return () => {
+      const leaves = !music.closed && joined && selfDid !== music.ownerDid;
+      off();
+      // Closed this tile with no chat card to go on playing: they left, and
+      // should not stay listed (nor hold the tile open for everyone else).
+      if (leaves)
+        void tick().then(() => {
+          if (!isPartyOnScreen(cardId))
+            api.sendUpdate(cardId, { action: "leave" }).catch((err) =>
+              console.warn("[waffle-party] could not leave:", err)
+            );
+        });
+    };
+  });
+
   async function send(data: unknown) {
     try {
       await host.sendUpdate(card.id, data);
@@ -291,7 +350,7 @@
 
   async function ended() {
     if (music.currentIndex !== null)
-      await send({ action: "ended", index: music.currentIndex });
+      await send({ action: "ended", index: music.currentIndex, cue: music.cue });
   }
 
 </script>
@@ -322,7 +381,8 @@
         bind:this={player}
         videoId={current}
         playing={music.playing}
-        position={handoffPosition ?? syncPosition}
+        position={aim.position}
+        cue={aim.n}
         {volume}
         controls={false}
         {captions}
@@ -333,8 +393,8 @@
           // only when the projected party position and this player disagree
           // past the watch library's threshold. Rate nudges do not exist on
           // YouTube (fractional rates round away), and a correction never
-          // fires mid-handoff or into a loading iframe.
-          if (!playerLoading && handoffPosition === null) {
+          // fires into a loading iframe.
+          if (!playerLoading) {
             const target = driftSeekTarget(
               stateTick(music),
               clockEstimateFor(music.tickBy),
@@ -347,16 +407,6 @@
               player?.seekLocal(target);
             }
           }
-          if (
-            handoffPosition !== null &&
-            handoffIsReadyToRelease(
-              playerLoading,
-              p,
-              handoffPosition,
-              duration
-            )
-          )
-            handoffPosition = null;
         }}
         onDuration={(d) => {
           duration = d;
@@ -372,8 +422,8 @@
          none layer, so YouTube's own (unsyncable) UI is unreachable by
          construction - only elements that re-enable pointer events act. -->
 
-    <!-- The shared synced chrome: center play/pause, transport bar,
-         vignette. pointer-events discipline lives inside the component -
+    <!-- The shared synced chrome: seek bar and transport
+         buttons. pointer-events discipline lives inside the component -
          hidden chrome stays pass-through so clicking the tile still
          focuses it like every other stream. -->
     <WaffleSyncedControls
@@ -383,6 +433,7 @@
       {volume}
       {captions}
       visible={chromeVisible}
+      nameBelow
       queueLabel={music.currentIndex !== null
         ? `${music.currentIndex + 1}/${music.queue.length}`
         : ""}
@@ -408,6 +459,7 @@
   .waffle-tile-player :global(> div > div) {
     height: 100%;
     min-height: 0;
+    aspect-ratio: auto;
     border: none;
     border-radius: 0;
   }

@@ -18,18 +18,21 @@ party's queue instead of starting a new one. Someone who is not in a party
 starts one, as above.
 
 Open the queue to add more video or playlist URLs. Party members can select a
-numbered track, remove it, go to the previous or next track, seek, pause/play,
+track, remove it, go to the previous or next track, seek, pause/play,
 adjust the local volume, and cycle looping between off, one track, and the
 entire queue. At the final track, next restarts it in track-loop mode and wraps
-to the first track in queue-loop mode. The queue shows video titles
-and becomes scrollable after about ten tracks. Playback and queue actions use
+to the first track in queue-loop mode. The queue shows each video's
+thumbnail and title, highlights the one playing, and scrolls when it is long. Playback and queue actions use
 the same icon controls as an in-call player; YouTube's embedded controls are
 intentionally blocked so only synchronized Waffle controls can affect a party.
 
 The host can disband the party. A participant may join only one Waffle Party in
-the same room at a time; refreshing or leaving removes that participant. If the
-host disconnects, members wait five seconds before closing the party and cancel
-that close if the host reconnects.
+the same room at a time; refreshing, leaving, or closing the call tile with the
+card off screen removes that participant. Someone who drops out has 15 seconds
+to come back before they are taken off the party; if it is the host, the party
+closes. In a call, the party has a tile while someone in it is in the call, and
+the host can disband it from the tile's right-click menu. A party its host left
+behind with nobody in it closes when they next join a call.
 
 Volume is a per-listener browser preference stored under
 `awful:plugin:waffle-party:audio_prefs`; it is never sent to the room. A new
@@ -45,9 +48,8 @@ track, without carrying members or activity forward.
 ## Playlists
 
 Playlist URLs do not require an API key: the party host's embedded player reads
-the playlist and shares up to 200 video IDs with the room. Tracks are shared in
-two-video batches so playback can begin before a long playlist has fully joined
-the queue. The card shows `Reading playlist…` while YouTube is resolving it and
+the playlist and shares up to 200 video IDs with the room, 100 at a time. The
+card shows `Reading playlist…` while YouTube is resolving it and
 then reports batch progress.
 
 ## Install

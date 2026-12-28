@@ -101,7 +101,9 @@
     playlistId?: string | null;
     hidden?: boolean;
     playing: boolean;
+    /** Where to go when `cue` changes, and where a new player starts. */
     position: number;
+    cue?: number;
     volume?: number;
     /** false = strip YouTube's own controls; only synced controls remain. */
     controls?: boolean;
@@ -125,6 +127,7 @@
     hidden = false,
     playing,
     position,
+    cue = 0,
     volume = 100,
     controls = true,
     captions = false,
@@ -250,7 +253,7 @@
   }
 
   function sync() {
-    const next = `${videoId}:${playing}:${position}`;
+    const next = `${videoId}:${cue}`;
     if (!player || !ready) return;
     player.setVolume(volume);
     if (!videoId) return;
@@ -258,6 +261,8 @@
       last = next;
       if (loaded !== videoId) {
         loaded = videoId;
+        // The last video's: this one may well play.
+        error = "";
         player.loadVideoById(videoId, position);
         appliedCaptions = null;
       } else player.seekTo(position, true);
@@ -301,7 +306,7 @@
         if (disposed) return;
         player = new YT.Player(mount, {
           width: "100%",
-          height: "200",
+          height: "100%",
           ...(videoId ? { videoId } : {}),
           playerVars: {
             playsinline: 1,
@@ -377,7 +382,7 @@
   $effect(() => {
     videoId;
     playing;
-    position;
+    cue;
     volume;
     sync();
     if (captions !== appliedCaptions) applyCaptions();
@@ -407,10 +412,12 @@
   class:-z-50={hidden}
   class="relative space-y-2"
 >
+  <!-- YouTube asks for at least 200x200. -->
   <div
-    bind:this={mount}
-    class="min-w-[200px] min-h-[200px] overflow-hidden rounded-md border border-border bg-black"
-  ></div>
+    class="aspect-video min-h-[200px] w-full min-w-[200px] overflow-hidden rounded-md bg-black [&>iframe]:size-full"
+  >
+    <div bind:this={mount}></div>
+  </div>
   <!-- YouTube controls are local-only. This inert shield consumes pointer
        input while Waffle Party's own controls render above the component. -->
   <div class="absolute inset-0 z-10" aria-hidden="true"></div>

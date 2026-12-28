@@ -3,13 +3,9 @@
   import {
     CircleOff,
     List,
+    LoaderCircle,
     LogIn,
     LogOut,
-    Pause,
-    Play,
-    Plus,
-    SkipBack,
-    SkipForward,
     Shuffle,
     Trash2,
     Music,
@@ -19,9 +15,10 @@
   import { Tip } from "$lib/plugins/ui";
   import WafflePlayer from "./WafflePlayer.svelte";
   import WaffleSyncedControls from "./WaffleSyncedControls.svelte";
-  import LoopButton, { queueButtonClass } from "./LoopButton.svelte";
+  import LoopButton, { tool, toolOff, toolOn } from "./LoopButton.svelte";
   import {
     initialState,
+    PLAYLIST_BATCH,
     playlistIdFromUrl,
     seekTarget,
     stateTick,
@@ -49,7 +46,7 @@
     initializeAudioVolume,
     setAudioVolume,
   } from "./audio-volume.svelte";
-import { createHostDepartureGrace } from "./host-departure";
+import { watchParty } from "./party-watch";
 
 let cardsSnapshot:
   | Promise<Array<{ id: string; senderDid: string; state?: unknown }>>
@@ -110,21 +107,15 @@ function sharedCardsSnapshot(host: HostApi, force = false) {
       // The choice just does not survive a reload.
     }
   }
-  // The classic below-player controls only serve the surfaces that mount no
-  // local player (the call tile is rendering); when the card IS the
-  // renderer, the overlay chrome on the player owns transport, seek and
-  // volume - the same chrome the call tile has.
-  const overlayControls = $derived(tilePresence.count === 0);
   // Seeded from the shared position, then owned locally (the scrubber and
   // the renderer handoff both write it), so this must NOT track music.
   let localPosition = $state(untrack(() => music.position));
+  // Shown instead of the player's own position while a player that took over
+  // is still loading.
   let transition = $state<RendererHandoff | null>(null);
   let transitionNow = $state(Date.now());
   let activeResyncId = $state<string | null>(null);
   let duration = $state(0);
-  // Seeded once; the slider owns it from then on.
-  let seekValue = $state(untrack(() => music.position));
-  let seeking = $state(false);
   let syncedJoinCount = 0;
   let syncedRequestId = "";
   let titles = $state<Record<string, string>>({});
@@ -139,28 +130,32 @@ function sharedCardsSnapshot(host: HostApi, force = false) {
   $effect(() => {
     if (music.tickBy && music.tickBy !== selfDid) ensureClock(host, music.tickBy);
   });
-  // Recomputed ONLY when the tick itself changes, never on unrelated state
-  // folds: music is a fresh object per fold, and a $derived reading
-  // Date.now() would mint a new projected value on every join or activity
-  // line - each one a changed position prop, each one a player seek.
-  // svelte-ignore state_referenced_locally -- seeded once; the effect below
-  // takes over. Seeding matters: effects run after mount, and the player is
-  // constructed with this prop's mount-time value.
-  let syncPosition = $state(untrack(() => music.position));
-  let lastTickKey = "";
-  $effect(() => {
-    const key = `${music.tickAtMs}|${music.tickBy}|${music.position}|${music.playing}|${music.currentIndex}`;
-    if (key === lastTickKey) return;
-    lastTickKey = key;
-    syncPosition =
+  function partyPosition(): number {
+    return (
       projectedTickPosition(
         stateTick(music),
         clockEstimateFor(music.tickBy),
         music.tickBy === selfDid,
         Date.now()
-      ) ?? music.position;
+      ) ?? music.position
+    );
+  }
+  // Where the player was last told to go. It moves only when `n` does, so
+  // telling it is always deliberate: the party moved (`music.cue`), or this
+  // surface took over from another at a known position. Letting go of a
+  // position never moves it, and small drift is the loop's below.
+  let aim = $state(untrack(() => ({ n: 0, position: partyPosition() })));
+  function aimAt(position: number) {
+    aim = { n: untrack(() => aim.n) + 1, position };
+  }
+  let lastCue = untrack(() => music.cue);
+  // Before the player updates: it would otherwise load the next video at the
+  // last one's position first.
+  $effect.pre(() => {
+    if (music.cue === lastCue) return;
+    lastCue = music.cue;
+    aimAt(untrack(partyPosition));
   });
-  const mountedAt = Date.now();
   let departureSent = false;
   let canRecreate = $state(false);
   let refreshInFlight = false;
@@ -231,7 +226,15 @@ function sharedCardsSnapshot(host: HostApi, force = false) {
       ? liveDurationState.duration
       : transition?.duration || duration
   );
-  const displayedPosition = $derived(seeking ? seekValue : rendererPosition);
+  const latest = $derived(music.activity.at(-1));
+  let queueList = $state<HTMLElement | null>(null);
+  // Open the queue on the track that is playing, not on the first of 200.
+  $effect(() => {
+    const list = queueList;
+    void music.currentIndex;
+    const row = list?.querySelector<HTMLElement>("[data-current]");
+    if (list && row) list.scrollTop = row.offsetTop - list.offsetTop - list.clientHeight / 3;
+  });
   const joined = $derived(music.members.has(selfDid));
   const pendingPlaylist = $derived(music.playlistRequests[0] ?? null);
   const listeners = $derived(
@@ -256,9 +259,11 @@ function sharedCardsSnapshot(host: HostApi, force = false) {
     )
       return;
     activeResyncId = null;
+    const position = untrack(partyPosition);
+    aimAt(position);
     transition = {
       token: transition?.token ?? 0,
-      position: music.position,
+      position,
       duration: response.duration || transition?.duration || duration,
       playing: music.playing,
       at: Date.now(),
@@ -323,6 +328,7 @@ function sharedCardsSnapshot(host: HostApi, force = false) {
       transition = h;
       transitionNow = Date.now();
       localPosition = h.position;
+      aimAt(h.position);
       // Suppress the join-sync effect that fires next: the handoff already
       // covers the auto-join activity the tile just created.
       syncedJoinCount = music.activitySeq;
@@ -347,6 +353,7 @@ function sharedCardsSnapshot(host: HostApi, force = false) {
         };
         transitionNow = Date.now();
         localPosition = live;
+        aimAt(live);
         syncedJoinCount = music.activitySeq;
         const update = rendererSyncUpdate(
           selfDid,
@@ -415,20 +422,13 @@ function sharedCardsSnapshot(host: HostApi, force = false) {
       atMs: Date.now(),
     });
   }
-  function commitSeek() {
-    seeking = false;
+  async function seekTo(position: number) {
     transition = null;
-    void send({ action: "seek", position: seekValue, atMs: Date.now() });
-  }
-  function formatTime(seconds: number): string {
-    if (!Number.isFinite(seconds) || seconds < 0) return "0:00";
-    const minutes = Math.floor(seconds / 60);
-    const remainder = Math.floor(seconds % 60);
-    return `${minutes}:${remainder.toString().padStart(2, "0")}`;
+    await send({ action: "seek", position, atMs: Date.now() });
   }
   async function ended() {
     if (music.currentIndex !== null)
-      await send({ action: "ended", index: music.currentIndex });
+      await send({ action: "ended", index: music.currentIndex, cue: music.cue });
   }
   async function join() {
     pending = "Joining party…";
@@ -510,6 +510,31 @@ function sharedCardsSnapshot(host: HostApi, force = false) {
         : {}),
     });
   });
+  // The member first in line for a request may not be playing the party at
+  // the moment - their card scrolled away, another room open. If theirs has
+  // not come after this long, anyone who is playing answers.
+  const BACKUP_ANSWER_MS = 3_000;
+  const openRequest = $derived(music.syncRequest?.id ?? null);
+  $effect(() => {
+    const id = openRequest;
+    if (!id || !joined || tilePresence.count > 0) return;
+    const timer = window.setTimeout(() => {
+      const request = music.syncRequest;
+      if (request?.id !== id || request.requesterDid === selfDid || music.currentIndex === null) return;
+      void send({
+        action: "sync",
+        index: music.currentIndex,
+        position: player?.currentTime() ?? localPosition,
+        playing: music.playing,
+        duration,
+        atMs: Date.now(),
+        requestId: id,
+        targetDid: request.requesterDid,
+      });
+    }, BACKUP_ANSWER_MS);
+    return () => window.clearTimeout(timer);
+  });
+
   async function add() {
     const playlistId = playlistIdFromUrl(url.trim());
     if (playlistId) {
@@ -554,8 +579,8 @@ function sharedCardsSnapshot(host: HostApi, force = false) {
   async function resolvePlaylist(videoIds: string[]) {
     if (!pendingPlaylist || selfDid !== music.ownerDid) return;
     const batches = Array.from(
-      { length: Math.ceil(videoIds.length / 2) },
-      (_, index) => videoIds.slice(index * 2, index * 2 + 2)
+      { length: Math.ceil(videoIds.length / PLAYLIST_BATCH) },
+      (_, index) => videoIds.slice(index * PLAYLIST_BATCH, (index + 1) * PLAYLIST_BATCH)
     );
     for (const [index, batch] of batches.entries()) {
       await send(
@@ -565,7 +590,7 @@ function sharedCardsSnapshot(host: HostApi, force = false) {
           videoIds: batch,
           done: index === batches.length - 1,
         },
-        `Adding playlist tracks (${Math.min((index + 1) * 2, videoIds.length)}/${videoIds.length})…`
+        `Adding playlist tracks (${Math.min((index + 1) * PLAYLIST_BATCH, videoIds.length)}/${videoIds.length})…`
       );
     }
   }
@@ -600,53 +625,16 @@ function sharedCardsSnapshot(host: HostApi, force = false) {
     const identityTimer = window.setInterval(() => {
       selfDid = host.selfDid();
     }, 250);
-    const hostDeparture = createHostDepartureGrace(
-      music.ownerDid,
-      () => host.peers(),
-      () => void send({ action: "host-left" })
-    );
-    const unsubscribe = host.onPeerDisconnect((peer) => {
-      // A card observes transport events before its join update is folded.
-      // Do not let a pre-join relay flap declare the party host gone.
-      if (
-        music.closed ||
-        !music.members.has(selfDid) ||
-        !music.members.has(peer.did)
-      )
-        return;
-      if (peer.did === music.ownerDid) hostDeparture.observeDisconnect(peer.did);
-      else if (selfDid === music.ownerDid)
-        void send({ action: "prune", did: peer.did });
+    const unwatchParty = watchParty({
+      host,
+      cardId: card.id,
+      selfDid: () => selfDid,
+      party: () => music,
+      send: (data) => void send(data),
     });
-    const unsubscribeBeforeDisconnect = host.onBeforeDisconnect(() => {
-      const action = departureAction();
-      if (action) host.sendUpdateImmediately(card.id, action);
-    });
-    const pruneTimer = window.setInterval(() => {
-      // Every member observes peer snapshots so a host reconnect cancels
-      // its locally pending close, not only the party owner’s copy.
-      hostDeparture.observePeers();
-      if (
-        Date.now() - mountedAt < 15_000 ||
-        music.closed ||
-        selfDid !== music.ownerDid
-      )
-        return;
-      const connected = new Set([
-        selfDid,
-        ...host.peers().map((peer) => peer.did),
-      ]);
-      for (const did of music.members.keys()) {
-        if (did !== music.ownerDid && !connected.has(did))
-          void send({ action: "prune", did });
-      }
-    }, 5_000);
     return () => {
       window.clearInterval(identityTimer);
-      window.clearInterval(pruneTimer);
-      hostDeparture.dispose();
-      unsubscribe();
-      unsubscribeBeforeDisconnect();
+      unwatchParty();
       unsubscribeCardStates();
       const action = departureAction();
       if (action) void send(action);
@@ -654,37 +642,69 @@ function sharedCardsSnapshot(host: HostApi, force = false) {
   });
 </script>
 
+{#snippet cover(videoId: string)}
+  <img
+    src={`https://i.ytimg.com/vi/${videoId}/mqdefault.jpg`}
+    alt=""
+    loading="lazy"
+    class="aspect-video w-full object-cover"
+  />
+{/snippet}
+
 <div
-  class="max-w-md space-y-3 rounded-lg border border-border bg-card p-3 text-card-foreground"
+  class="w-full max-w-md space-y-2 rounded-lg border border-border bg-card p-3 text-card-foreground"
 >
-  <div class="flex items-center justify-between">
-    <strong class="font-mono text-sm">Waffle Party</strong
-    >{#if !music.closed}<span class="text-xs text-muted-foreground"
-        >{music.members.size} listening</span
-      >{/if}
-  </div>
-  {#if music.closed}<p class="py-8 text-center text-sm text-muted-foreground">
-      The party is over.. heh..~
-    </p>{#if canRecreate}<Tip text="Start a new party with the same queue">
-      {#snippet children(props)}
-        <button
-          type="button"
-          {...props}
-          class="mx-auto block rounded bg-muted/70 px-3 py-2 text-xs text-foreground hover:bg-muted"
-          onclick={recreate}
-          aria-label="Start a new party with the same queue"
-        >Start again</button>
-      {/snippet}
-    </Tip>{/if}{:else if joined && (current || pendingPlaylist)}<div class="space-y-1">
-      {#if tilePresence.count > 0}
-        <!-- ONE renderer at a time: while the call tile plays the party,
-             this card is just a pointer to it. No second player, no muted
-             shadow instance, no split lifecycle. -->
-        <p
-          class="rounded bg-primary/10 px-2 py-2 text-center font-mono text-xs text-primary"
+  {#if music.closed}
+    <div class="flex items-center justify-between gap-3">
+      <p class="text-xs text-muted-foreground">The party is over.. heh..~</p>
+      {#if canRecreate}<Tip text="Start a new party with the same queue">
+        {#snippet children(props)}
+          <button
+            type="button"
+            {...props}
+            class="shrink-0 cursor-pointer rounded-md bg-muted px-2.5 py-1.5 text-xs hover:bg-muted/70"
+            onclick={recreate}
+            aria-label="Start a new party with the same queue">Start again</button
+          >
+        {/snippet}
+      </Tip>{/if}
+    </div>
+  {:else}
+    <!-- What is on, and who is here: the frame around the card already says
+         which plugin this is. -->
+    <div class="min-w-0">
+      {#if current}
+        <a
+          href={link(current)}
+          target="_blank"
+          rel="noreferrer"
+          class="block truncate text-sm font-semibold hover:underline"
+          >{titles[current] ?? "Loading title…"}</a
         >
-          ▶ Rendering in the call
+      {:else}
+        <p class="text-sm font-semibold">
+          {pendingPlaylist ? "Loading playlist…" : "Nothing playing"}
         </p>
+      {/if}
+      <p class="truncate text-xs text-muted-foreground">
+        {music.members.size} listening: {listeners.map((l) => l.name).join(", ")}
+      </p>
+    </div>
+
+    {#if !joined}
+      {#if current}<div class="overflow-hidden rounded-md">{@render cover(current)}</div>{/if}
+      <button
+        type="button"
+        class="flex w-full cursor-pointer items-center justify-center gap-2 rounded-md bg-primary px-3 py-2 text-xs font-medium text-primary-foreground hover:bg-primary/90 disabled:opacity-60"
+        disabled={pending !== null}
+        onclick={join}><LogIn class="size-4" />Join party</button
+      >
+    {:else}
+      {#if tilePresence.count > 0}
+        <!-- ONE renderer at a time: while the call tile plays the party, this
+             card only steers it. No second player, no split lifecycle. -->
+        <p class="text-xs text-primary">Playing in the call</p>
+        {#if current}{@render controls(true)}{/if}
       {:else if current}
       <!-- svelte-ignore a11y_no_static_element_interactions -->
       <div
@@ -696,7 +716,8 @@ function sharedCardsSnapshot(host: HostApi, force = false) {
         bind:this={player}
         videoId={current}
         playing={music.playing}
-        position={transition?.position ?? syncPosition}
+        position={aim.position}
+        cue={aim.n}
         {volume}
         controls={false}
         {captions}
@@ -739,68 +760,155 @@ function sharedCardsSnapshot(host: HostApi, force = false) {
         onPlayable={() => (playerLoading = false)}
         onError={() => (playerLoading = false)}
       />
-      {#if current}
-        <!-- The same synced chrome the call tile renders: center
-             play/pause, transport bar, vignette - revealed on hover. -->
-        <WaffleSyncedControls
-          playing={music.playing}
-          position={localPosition}
-          duration={rendererDuration}
-          {volume}
-          {captions}
-          visible={playerHover}
-          vignetteBoost
-          docked={musicOnly}
-          queueLabel={music.currentIndex !== null
-            ? `${music.currentIndex + 1}/${music.queue.length}`
-            : ""}
-          onTogglePlay={() => void togglePlayback()}
-          onPrevious={() => void previous()}
-          onSkip={() => void send({ action: "skip" }, "Skipping…")}
-          onSeek={(p) =>
-            void send({ action: "seek", position: p, atMs: Date.now() })}
-          onSeekBy={(d) => void seekBy(d)}
-          onVolume={setVolume}
-          onToggleCaptions={() => (captions = !captions)}
-        />
+      {#if playerLoading}
+        <div
+          class="pointer-events-none absolute inset-0 z-10 grid place-items-center"
+          role="status"
+          aria-label="Loading player"
+        >
+          <LoaderCircle class="size-6 animate-spin text-white/70" />
+        </div>
       {/if}
+      {#if !musicOnly}{@render controls(false)}{/if}
       </div>
-      {#if playerLoading}<p class="text-center text-xs text-muted-foreground">
-          Loading player…
-        </p>{/if}
-      {:else}<p class="py-8 text-center text-sm text-muted-foreground">
-        Loading playlist…
-      </p>{/if}
-    </div>{:else if !joined}<p
-      class="py-5 text-center text-sm text-muted-foreground"
-    >
-      Join this party to listen together
-    </p>{:else if joined && pendingPlaylist}<p
-      class="text-sm text-muted-foreground"
-    >
-      Loading playlist…
-    </p>{:else}<p class="text-sm text-muted-foreground">
-      The queue is empty.
-    </p>{/if}
-  {#if pending}<p
-      class="rounded bg-muted px-2 py-1 text-xs text-muted-foreground"
-      role="status"
-    >
-      {pending}
-    </p>{/if}
-  {#if pendingPlaylist && !pending}<p
-      class="rounded bg-muted px-2 py-1 text-xs text-muted-foreground"
-      role="status"
-    >
-      Reading playlist…
-    </p>{/if}
+      {#if musicOnly}{@render controls(true)}{/if}
+      {:else if !pendingPlaylist}
+        <p class="py-4 text-center text-xs text-muted-foreground">
+          The queue is empty. Add a video, or use /play.
+        </p>
+      {/if}
+
+      <div class="flex items-center gap-1">
+        <button
+          type="button"
+          class="{tool} gap-1.5 text-xs {queueOpen ? toolOn : toolOff}"
+          onclick={() => (queueOpen = !queueOpen)}
+          aria-expanded={queueOpen}
+          aria-label={queueOpen ? "Hide queue" : "Show queue"}
+          ><List class="size-4" />Queue <span class="tabular-nums opacity-70"
+            >{music.currentIndex !== null
+              ? `${music.currentIndex + 1}/${music.queue.length}`
+              : music.queue.length}</span
+          ></button
+        >
+        <LoopButton mode={music.loop} disabled={pending !== null} onclick={cycleLoop} />
+        {#if music.queue.length > 1}
+          <Tip text="Shuffle queue (for everyone)">
+            {#snippet children(props)}
+              <button
+                {...props}
+                class="{tool} {toolOff}"
+                disabled={pending !== null}
+                onclick={() => send({ action: "shuffle" }, "Shuffling…")}
+                aria-label="Shuffle queue (for everyone)"><Shuffle class="size-4" /></button
+              >
+            {/snippet}
+          </Tip>
+        {/if}
+        <Tip text={musicOnly ? "Show the video (only you)" : "Music only (only you)"}>
+          {#snippet children(props)}
+            <button
+              {...props}
+              class="{tool} {musicOnly ? toolOn : toolOff}"
+              onclick={toggleMusicOnly}
+              aria-label={musicOnly ? "Show the video (only you)" : "Music only (only you)"}
+              aria-pressed={musicOnly}><Music class="size-4" /></button
+            >
+          {/snippet}
+        </Tip>
+        <Tip text={selfDid === music.ownerDid ? "Disband party" : "Leave party"}>
+          {#snippet children(props)}
+            <button
+              {...props}
+              class="{tool} ml-auto text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
+              disabled={pending !== null}
+              onclick={() =>
+                selfDid === music.ownerDid
+                  ? send({ action: "close" }, "Disbanding party…")
+                  : send({ action: "leave" }, "Leaving party…")}
+              aria-label={selfDid === music.ownerDid ? "Disband party" : "Leave party"}
+              >{#if selfDid === music.ownerDid}<CircleOff class="size-4" />{:else}<LogOut
+                  class="size-4"
+                />{/if}</button
+            >
+          {/snippet}
+        </Tip>
+      </div>
+
+      {#if queueOpen}
+        <form
+          class="flex gap-1.5"
+          onsubmit={(event) => {
+            event.preventDefault();
+            void add();
+          }}
+        >
+          <input
+            class="h-8 min-w-0 flex-1 rounded-md border border-input bg-background px-2 text-xs"
+            disabled={pending !== null}
+            bind:value={url}
+            aria-label="YouTube video or playlist link"
+            placeholder="YouTube video or playlist link"
+          />
+          <button
+            class="h-8 shrink-0 cursor-pointer rounded-md bg-muted px-3 text-xs hover:bg-muted/70 disabled:opacity-60"
+            disabled={pending !== null}
+            aria-label="Add to queue">Add</button
+          >
+        </form>
+        {#if error}<p class="text-xs text-destructive">{error}</p>{/if}
+        <div class="queue-list max-h-56 overflow-y-auto" bind:this={queueList}>
+          {#each music.queue as videoId, index (index)}
+            {@const isCurrent = index === music.currentIndex}
+            <div
+              data-current={isCurrent || undefined}
+              class="group/row flex items-center gap-1 rounded-md pr-1 {isCurrent
+                ? 'bg-primary/10'
+                : 'hover:bg-muted/60'}"
+            >
+              <button
+                class="flex min-w-0 flex-1 cursor-pointer items-center gap-2 p-1 text-left text-xs disabled:opacity-60"
+                disabled={pending !== null}
+                aria-current={isCurrent || undefined}
+                onclick={() => send({ action: "select", index }, "Changing track…")}
+              >
+                <span class="w-14 shrink-0 overflow-hidden rounded">{@render cover(videoId)}</span>
+                <span class="min-w-0 flex-1 truncate {isCurrent ? 'font-medium text-primary' : ''}"
+                  >{titles[videoId] ?? "Loading title…"}</span
+                >
+              </button>
+              <Tip text="Remove from queue">
+                {#snippet children(props)}
+                  <button
+                    {...props}
+                    class="shrink-0 cursor-pointer rounded p-1.5 text-muted-foreground hover:text-destructive focus-visible:opacity-100 disabled:opacity-60 [@media(hover:hover)]:opacity-0 [@media(hover:hover)]:group-hover/row:opacity-100"
+                    disabled={pending !== null}
+                    onclick={() => send({ action: "remove", index }, "Removing track…")}
+                    aria-label="Remove {titles[videoId] ?? 'track'}"><Trash2 class="size-3.5" /></button
+                  >
+                {/snippet}
+              </Tip>
+            </div>
+          {/each}
+        </div>
+      {/if}
+    {/if}
+
+    <!-- One line that is always there, so news never moves the card. -->
+    <p class="h-4 truncate text-[11px] leading-4 text-muted-foreground" role="status">
+      {#if pending}{pending}{:else if pendingPlaylist}Reading playlist…{:else if latest}{latest.senderName}
+        {latest.action}{#if latest.videoId}&nbsp;{titles[latest.videoId] ??
+            cachedTitle(latest.videoId) ??
+            "a video"}{/if}{/if}
+    </p>
+  {/if}
+
   {#if !music.closed && selfDid === music.ownerDid && pendingPlaylist}
     <!-- The owner's playlist resolver: a hidden cue-only player that exists
          to read the playlist's video ids and feed resolve-playlist batches.
-         The VISIBLE player used to double as this, but only when nothing
-         was playing - add a playlist mid-track (or while the call tile
-         rendered) and the request sat unresolved forever. Keyed so each
-         queued playlist gets a fresh iframe (the cue happens in onReady). -->
+         Separate from the visible player, so a playlist added mid-track (or
+         while the call tile renders) resolves too. Keyed so each queued
+         playlist gets a fresh iframe (the cue happens in onReady). -->
     {#key pendingPlaylist}
       <WafflePlayer
         videoId={null}
@@ -814,253 +922,26 @@ function sharedCardsSnapshot(host: HostApi, force = false) {
       />
     {/key}
   {/if}
-  {#if !music.closed && joined}<div class="space-y-1">
-      {#if !overlayControls}
-      <input
-        class="w-full"
-        type="range"
-        min="0"
-        max={rendererDuration || 0}
-        step="1"
-        value={displayedPosition}
-        disabled={rendererDuration <= 0}
-        onchange={commitSeek}
-        oninput={(event) => {
-          seekValue = Number(event.currentTarget.value);
-          seeking = true;
-        }}
-        aria-label="Seek video"
-      />
-      <div class="-mt-2 pb-1 text-right font-mono text-[11px] text-muted-foreground">
-        {formatTime(displayedPosition)} / {formatTime(rendererDuration)}
-      </div>
-      {/if}
-      <div class="space-y-2 text-xs">
-        <div class="flex items-center gap-2">
-          <div class="flex gap-2">
-          {#if !overlayControls}
-          <Tip text="Previous track">
-            {#snippet children(props)}
-              <button
-                {...props}
-                class="rounded border border-border px-3 py-2 disabled:opacity-60"
-                disabled={pending !== null}
-                onclick={previous}
-                aria-label="Previous track"><SkipBack class="size-4" /></button
-              >
-            {/snippet}
-          </Tip>
-          <Tip text={music.playing ? "Pause" : "Play"}>
-            {#snippet children(props)}
-              <button
-                {...props}
-                class="rounded bg-primary px-3 py-2 text-primary-foreground disabled:opacity-60"
-                disabled={pending !== null}
-                onclick={togglePlayback} aria-label={music.playing ? "Pause" : "Play"}>{#if music.playing}<Pause class="size-4" />{:else}<Play class="size-4" />{/if}</button
-              >
-            {/snippet}
-          </Tip>
-          <Tip text="Skip">
-            {#snippet children(props)}
-              <button
-                {...props}
-                class="rounded border border-border px-3 py-2 disabled:opacity-60"
-                disabled={pending !== null}
-                onclick={() => send({ action: "skip" }, "Skipping…")} aria-label="Skip"><SkipForward class="size-4" /></button
-              >
-            {/snippet}
-          </Tip>
-          {/if}
-          <Tip text={queueOpen ? "Hide queue" : "Show queue"}>
-            {#snippet children(props)}
-              <button
-                {...props}
-                class="rounded border px-3 py-2 transition-colors {queueButtonClass(
-                  queueOpen
-                )}"
-                onclick={() => (queueOpen = !queueOpen)}
-                aria-label={queueOpen ? "Hide queue" : "Show queue"}
-                ><List class="size-4" /></button
-              >
-            {/snippet}
-          </Tip>
-          <LoopButton
-            mode={music.loop}
-            disabled={pending !== null}
-            onclick={cycleLoop}
-          />
-          {#if music.queue.length > 1}
-            <Tip text="Shuffle queue (for everyone)">
-              {#snippet children(props)}
-                <button
-                  {...props}
-                  class="rounded border border-border px-3 py-2 hover:bg-muted disabled:opacity-60"
-                  disabled={pending !== null}
-                  onclick={() => send({ action: "shuffle" }, "Shuffling…")}
-                  aria-label="Shuffle queue (for everyone)"
-                  ><Shuffle class="size-4" /></button
-                >
-              {/snippet}
-            </Tip>
-          {/if}
-          <Tip text={musicOnly ? "Show the video (only you)" : "Music only (only you)"}>
-            {#snippet children(props)}
-              <button
-                {...props}
-                class="rounded border px-3 py-2 transition-colors {queueButtonClass(
-                  musicOnly
-                )}"
-                onclick={toggleMusicOnly}
-                aria-label={musicOnly
-                  ? "Show the video (only you)"
-                  : "Music only (only you)"}
-                aria-pressed={musicOnly}
-                ><Music class="size-4" /></button
-              >
-            {/snippet}
-          </Tip>
-          </div>
-          <div class="ml-auto flex gap-2">
-          {#if selfDid === music.ownerDid}<Tip text="Disband party">
-              {#snippet children(props)}
-                <button
-                  {...props}
-                  class="rounded border border-destructive px-3 py-2 text-destructive disabled:opacity-60"
-                  disabled={pending !== null}
-                  onclick={() => send({ action: "close" }, "Disbanding party…")}
-                  aria-label="Disband party"
-                  ><CircleOff class="size-4" /></button
-                >
-              {/snippet}
-            </Tip>{:else}<Tip text="Leave party">
-              {#snippet children(props)}
-                <button
-                  {...props}
-                  class="rounded border border-border px-3 py-2 disabled:opacity-60"
-                  disabled={pending !== null}
-                  onclick={() => send({ action: "leave" }, "Leaving party…")}
-                  aria-label="Leave party"
-                  ><LogOut class="size-4" /></button
-                >
-              {/snippet}
-            </Tip>{/if}
-          </div>
-        </div>
-        <!-- oninput, not onchange: change fires on RELEASE, so the volume
-             jumped only once the drag ended and there was no way to find a
-             level by ear. The seek slider above keeps the split because
-             scrubbing on every pixel is expensive; volume has no such
-             reason. The readout is here because a bare track with no number
-             gives no way to tell where you are or where you were. -->
-        {#if !overlayControls}
-        <label class="flex items-center gap-2"
-          >Vol <input
-            class="w-1/4 max-w-24"
-            type="range"
-            min="0"
-            max="100"
-            value={volume}
-            oninput={(event) => setVolume(Number(event.currentTarget.value))}
-            aria-label="Volume (only you)"
-          /><!-- aria-hidden: a range input already announces its value, and
-               without this the accessible NAME became "Vol 74%" and changed
-               on every pixel of the drag. Same label as the call tile's, so
-               the two surfaces describe the same control the same way. -->
-          <span
-            aria-hidden="true"
-            class="w-8 shrink-0 text-right tabular-nums">{volume}%</span
-          ></label
-        >
-        {/if}
-      </div>
-    </div>
-    {#if queueOpen}
-      <div class="space-y-2">
-        <div class="flex gap-2">
-          <input
-            class="min-w-0 flex-1 rounded border border-input bg-background px-2 py-1 text-xs"
-            disabled={pending !== null}
-            bind:value={url}
-            placeholder="YouTube video or playlist URL"
-          /><Tip text="Add to queue">
-            {#snippet children(props)}
-              <button
-                {...props}
-                class="rounded border border-border px-2 text-xs disabled:opacity-60"
-                disabled={pending !== null}
-                onclick={add}
-                aria-label="Add to queue"><Plus class="size-4" /></button
-              >
-            {/snippet}
-          </Tip>
-        </div>
-        {#if error}<p class="text-xs text-destructive">{error}</p>{/if}
-        <div
-          class="queue-list max-h-52 space-y-1 overflow-y-scroll pr-1"
-          style="max-height: 13rem; overflow-y: scroll; scrollbar-gutter: stable;"
-        >
-          {#each music.queue as videoId, index (index)}<div
-              class="flex items-center justify-between gap-2 text-xs"
-            >
-              <button
-                class="min-w-0 flex-1 truncate text-left text-primary underline disabled:opacity-60"
-                disabled={pending !== null}
-                onclick={() =>
-                  send({ action: "select", index }, "Changing track…")}
-                >#{index + 1} {titles[videoId] ?? "Loading title…"}</button
-              ><Tip text="Remove track">
-                {#snippet children(props)}
-                  <button
-                    {...props}
-                    class="shrink-0 text-destructive disabled:opacity-60"
-                    disabled={pending !== null}
-                    onclick={() =>
-                      send({ action: "remove", index }, "Removing track…")}
-                    aria-label="Remove track"><Trash2 class="size-4" /></button
-                  >
-                {/snippet}
-              </Tip>
-            </div>{/each}
-        </div>
-      </div>
-    {/if}{/if}{#if !music.closed && !joined}<Tip text="Join party">
-      {#snippet children(props)}
-        <button
-          {...props}
-          class="rounded bg-primary px-3 py-2 text-xs text-primary-foreground disabled:opacity-60"
-          disabled={pending !== null}
-          onclick={join}
-          aria-label="Join party"
-          ><LogIn class="size-4" /></button
-        >
-      {/snippet}
-    </Tip>{/if}
-  <div
-    class="grid {music.closed
-      ? 'grid-cols-1'
-      : 'grid-cols-2'} gap-3 border-t border-border pt-2 text-xs text-muted-foreground"
-  >
-    <div>
-      <div class="mb-1 font-medium text-card-foreground">Activity</div>
-      {#each music.activity.slice(-4) as event, index (`${event.senderName}-${index}`)}<div
-        >
-          {event.senderName}
-          {event.action}{#if event.videoId}&nbsp;<a
-              class="text-primary underline"
-              href={link(event.videoId)}
-              target="_blank"
-              rel="noreferrer">{titles[event.videoId] ?? "Loading title…"}</a
-            >{/if}
-        </div>{/each}
-    </div>
-    {#if !music.closed}<div>
-        <div class="mb-1 font-medium text-card-foreground">Party members</div>
-        {#each listeners as listener (listener.did)}<div class="truncate">
-            {listener.name}
-          </div>{/each}
-      </div>{/if}
-  </div>
 </div>
+
+{#snippet controls(docked: boolean)}
+  <WaffleSyncedControls
+    playing={music.playing}
+    position={rendererPosition}
+    duration={rendererDuration}
+    {volume}
+    {captions}
+    visible={playerHover}
+    {docked}
+    onTogglePlay={() => void togglePlayback()}
+    onPrevious={() => void previous()}
+    onSkip={() => void send({ action: "skip" }, "Skipping…")}
+    onSeek={(position) => void seekTo(position)}
+    onSeekBy={(d) => void seekBy(d)}
+    onVolume={setVolume}
+    onToggleCaptions={docked ? undefined : () => (captions = !captions)}
+  />
+{/snippet}
 
 <style>
   .queue-list {

@@ -9,17 +9,11 @@
         : "Loop Queue";
   }
 
-  export function loopButtonClass(mode: LoopMode): string {
-    return mode === "off"
-      ? "border-border hover:bg-muted"
-      : "border-green-500/50 text-green-500 hover:bg-green-500/10";
-  }
-
-  export function queueButtonClass(open: boolean): string {
-    return open
-      ? "border-green-500/50 bg-green-500/10 text-green-500 hover:bg-green-500/20"
-      : "border-border hover:bg-muted";
-  }
+  /** The party's small icon buttons, one size and shape. */
+  export const tool =
+    "flex h-8 min-w-8 shrink-0 cursor-pointer items-center justify-center rounded-md px-2 transition-colors disabled:opacity-60";
+  export const toolOff = "text-muted-foreground hover:bg-muted hover:text-foreground";
+  export const toolOn = "bg-primary/10 text-primary hover:bg-primary/20";
 </script>
 
 <script lang="ts">
@@ -40,9 +34,7 @@
   {#snippet children(props)}
     <button
       {...props}
-      class="flex items-center gap-1 rounded border px-3 py-2 transition-colors disabled:opacity-60 {loopButtonClass(
-        mode
-      )}"
+      class="{tool} {mode === 'off' ? toolOff : toolOn}"
       {disabled}
       {onclick}
       aria-label={label}
