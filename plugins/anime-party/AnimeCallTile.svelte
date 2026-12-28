@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { untrack } from "svelte";
+  import { onMount, tick, untrack } from "svelte";
   import { LogIn } from "@lucide/svelte";
   import type { HostApi } from "$lib/plugins/api";
   import type { Message } from "$lib/transport/transport.svelte";
@@ -17,6 +17,7 @@
   } from "./logic";
   import { episodes as fetchEpisodes, type Episode, type Lang } from "./anilist";
   import { episodeLabel } from "./titles";
+  import { isPartyOnScreen, watchParty } from "./party-watch";
   import { driftCorrection, projectedTickPosition } from "./watch-drift";
   import { clockEstimateFor, ensureClock } from "./clock";
   import {
@@ -359,6 +360,32 @@
     });
   });
 
+  onMount(() => {
+    const off = watchParty({
+      host,
+      cardId: card.id,
+      selfDid: () => selfDid,
+      party: () => anime,
+      send: (data) => void send(data),
+    });
+    // Read here: the props are gone once this has unmounted.
+    const cardId = card.id;
+    const api = host;
+    return () => {
+      const leaves = !anime.closed && joined && selfDid !== anime.ownerDid;
+      off();
+      // Closed this tile with no chat card to go on playing: they left, and
+      // should not stay listed (nor hold the tile open for everyone else).
+      if (leaves)
+        void tick().then(() => {
+          if (!isPartyOnScreen(cardId))
+            api.sendUpdate(cardId, { action: "leave" }).catch((err) =>
+              console.warn("[anime-party] could not leave:", err)
+            );
+        });
+    };
+  });
+
   async function send(data: unknown) {
     try {
       await host.sendUpdate(card.id, data);
@@ -507,8 +534,8 @@
          embed's own controls are out of reach here anyway; only elements
          that re-enable pointer events act. -->
 
-    <!-- The shared synced chrome: center play/pause, transport bar,
-         vignette. pointer-events discipline lives inside the component -
+    <!-- The shared synced chrome: seek bar and transport
+         buttons. pointer-events discipline lives inside the component -
          hidden chrome stays pass-through so clicking the tile still
          focuses it like every other stream. -->
     <AnimeSyncedControls
@@ -517,6 +544,7 @@
       {duration}
       {lang}
       visible={chromeVisible && !playerNeedsClick}
+      nameBelow
       queueLabel={anime.currentIndex !== null
         ? `${anime.currentIndex + 1}/${anime.queue.length}`
         : ""}

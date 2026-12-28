@@ -333,10 +333,10 @@ export function reduce(
             null
           );
     case "host-left": {
-      const observers = [...anime.members.keys()].filter(
-        (did) => did !== anime.ownerDid
-      );
-      return !anime.members.has(ctx.senderDid) || observers[0] !== ctx.senderDid
+      // Any member may report it: only the first in line used to count, and
+      // the party never ended when that one had left too, or had no party
+      // surface on screen to notice.
+      return !anime.members.has(ctx.senderDid) || ctx.senderDid === anime.ownerDid
         ? anime
         : withActivity(
             { ...anime, playing: false, closed: true },
@@ -608,7 +608,6 @@ export function reduce(
     case "seek": {
       if (anime.currentIndex === null || !validPosition(data.position))
         return anime;
-      if (anime.position === data.position) return anime;
       return withActivity(
         { ...anime, position: data.position, ...tickOf(data, ctx) },
         ctx,

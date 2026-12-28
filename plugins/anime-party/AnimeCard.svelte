@@ -1,17 +1,12 @@
 <script lang="ts">
   import { onMount, untrack } from "svelte";
   import {
-    ArrowLeft,
     CircleOff,
     List,
     ListPlus,
+    LoaderCircle,
     LogIn,
     LogOut,
-    Pause,
-    Play,
-    Search,
-    SkipBack,
-    SkipForward,
     Trash2,
   } from "@lucide/svelte";
   import type { HostApi } from "$lib/plugins/api";
@@ -20,7 +15,6 @@
   import { Tip } from "$lib/plugins/ui";
   import AnimePlayer from "./AnimePlayer.svelte";
   import AnimeSyncedControls from "./AnimeSyncedControls.svelte";
-  import { queueButtonClass } from "./LoopButton.svelte";
   import {
     episodes as fetchEpisodes,
     search as searchShows,
@@ -53,7 +47,7 @@
     rendererSyncUpdate,
     type RendererHandoff,
   } from "./tile-presence.svelte";
-  import { createHostDepartureGrace } from "./host-departure";
+  import { watchParty } from "./party-watch";
 
   /** AniList is down or rate-limiting this browser: a fact about the
    *  catalog, not about the party, so say when to try again. */
@@ -97,8 +91,9 @@ function sharedCardsSnapshot(host: HostApi, force = false) {
   const anime = $derived(
     (cardState as AnimeState | undefined) ?? initialState(null)
   );
-  let queueOpen = $state(false);
-  let addOpen = $state(false);
+  /** The list open under the controls. */
+  let panel = $state<"queue" | "add" | null>(null);
+  let queueList = $state<HTMLElement | null>(null);
   let error = $state("");
   let player = $state<AnimePlayer | null>(null);
   let playerHover = $state(false);
@@ -117,11 +112,6 @@ function sharedCardsSnapshot(host: HostApi, force = false) {
   let episodesLoading = $state(false);
   let episodesError = $state("");
   let episodesLoadedFor: number | null = null;
-  // The classic below-player controls only serve the surfaces that mount no
-  // local player (the call tile is rendering); when the card IS the
-  // renderer, the overlay chrome on the player owns transport and seek -
-  // the same chrome the call tile has.
-  const overlayControls = $derived(tilePresence.count === 0);
   // Seeded from the shared position, then owned locally (the scrubber and
   // the renderer handoff both write it), so this must NOT track anime.
   let localPosition = $state(untrack(() => anime.position));
@@ -129,9 +119,6 @@ function sharedCardsSnapshot(host: HostApi, force = false) {
   let transitionNow = $state(Date.now());
   let activeResyncId = $state<string | null>(null);
   let duration = $state(0);
-  // Seeded once; the slider owns it from then on.
-  let seekValue = $state(untrack(() => anime.position));
-  let seeking = $state(false);
   let syncedJoinCount = 0;
   let syncedRequestId = "";
   let pending = $state<string | null>(null);
@@ -167,7 +154,6 @@ function sharedCardsSnapshot(host: HostApi, force = false) {
         Date.now()
       ) ?? anime.position;
   });
-  const mountedAt = Date.now();
   let departureSent = false;
   let canRecreate = $state(false);
   let refreshInFlight = false;
@@ -241,8 +227,24 @@ function sharedCardsSnapshot(host: HostApi, force = false) {
       ? liveDurationState.duration
       : transition?.duration || duration
   );
-  const displayedPosition = $derived(seeking ? seekValue : rendererPosition);
   const joined = $derived(anime.members.has(selfDid));
+  const picking = $derived(anime.show === null || changingShow);
+  /** With nothing queued, choosing episodes is the only thing left to do. */
+  const addOpen = $derived(panel === "add" || !anime.queue.length);
+  const latest = $derived(anime.activity.at(-1));
+  /** The card's small buttons, one size and shape. */
+  const tool =
+    "flex h-8 min-w-8 shrink-0 cursor-pointer items-center justify-center rounded-md px-2 transition-colors disabled:opacity-60";
+  const toolOff = "text-muted-foreground hover:bg-muted hover:text-foreground";
+  const toolOn = "bg-primary/10 text-primary hover:bg-primary/20";
+  // Bring the playing episode into view in the list, never the page.
+  $effect(() => {
+    anime.currentIndex;
+    const row = queueList?.querySelector<HTMLElement>("[data-current]");
+    if (queueList && row)
+      queueList.scrollTop =
+        row.offsetTop - queueList.offsetTop - queueList.clientHeight / 2 + row.offsetHeight / 2;
+  });
   const listeners = $derived(
     Array.from(anime.members.entries()).map(([did, name]) => ({
       did,
@@ -469,16 +471,9 @@ function sharedCardsSnapshot(host: HostApi, force = false) {
       atMs: Date.now(),
     });
   }
-  function commitSeek() {
-    seeking = false;
+  async function seekTo(position: number) {
     transition = null;
-    void send({ action: "seek", position: seekValue, atMs: Date.now() });
-  }
-  function formatTime(seconds: number): string {
-    if (!Number.isFinite(seconds) || seconds < 0) return "0:00";
-    const minutes = Math.floor(seconds / 60);
-    const remainder = Math.floor(seconds % 60);
-    return `${minutes}:${remainder.toString().padStart(2, "0")}`;
+    await send({ action: "seek", position, atMs: Date.now() });
   }
   async function ended() {
     if (anime.currentIndex === null) return;
@@ -716,53 +711,16 @@ function sharedCardsSnapshot(host: HostApi, force = false) {
     const identityTimer = window.setInterval(() => {
       selfDid = host.selfDid();
     }, 250);
-    const hostDeparture = createHostDepartureGrace(
-      anime.ownerDid,
-      () => host.peers(),
-      () => void send({ action: "host-left" })
-    );
-    const unsubscribe = host.onPeerDisconnect((peer) => {
-      // A card observes transport events before its join update is folded.
-      // Do not let a pre-join relay flap declare the party host gone.
-      if (
-        anime.closed ||
-        !anime.members.has(selfDid) ||
-        !anime.members.has(peer.did)
-      )
-        return;
-      if (peer.did === anime.ownerDid) hostDeparture.observeDisconnect(peer.did);
-      else if (selfDid === anime.ownerDid)
-        void send({ action: "prune", did: peer.did });
+    const unwatchParty = watchParty({
+      host,
+      cardId: card.id,
+      selfDid: () => selfDid,
+      party: () => anime,
+      send: (data) => void send(data),
     });
-    const unsubscribeBeforeDisconnect = host.onBeforeDisconnect(() => {
-      const action = departureAction();
-      if (action) host.sendUpdateImmediately(card.id, action);
-    });
-    const pruneTimer = window.setInterval(() => {
-      // Every member observes peer snapshots so a host reconnect cancels
-      // its locally pending close, not only the party owner's copy.
-      hostDeparture.observePeers();
-      if (
-        Date.now() - mountedAt < 15_000 ||
-        anime.closed ||
-        selfDid !== anime.ownerDid
-      )
-        return;
-      const connected = new Set([
-        selfDid,
-        ...host.peers().map((peer) => peer.did),
-      ]);
-      for (const did of anime.members.keys()) {
-        if (did !== anime.ownerDid && !connected.has(did))
-          void send({ action: "prune", did });
-      }
-    }, 5_000);
     return () => {
       window.clearInterval(identityTimer);
-      window.clearInterval(pruneTimer);
-      hostDeparture.dispose();
-      unsubscribe();
-      unsubscribeBeforeDisconnect();
+      unwatchParty();
       unsubscribeCardStates();
       const action = departureAction();
       if (action) void send(action);
@@ -771,497 +729,356 @@ function sharedCardsSnapshot(host: HostApi, force = false) {
 </script>
 
 <div
-  class="max-w-md space-y-3 rounded-lg border border-border bg-card p-3 text-card-foreground"
+  class="w-full max-w-md space-y-2 rounded-lg border border-border bg-card p-3 text-card-foreground"
 >
-  <div class="flex items-center justify-between">
-    <strong class="font-mono text-sm">Anime Party</strong
-    >{#if !anime.closed}<span class="text-xs text-muted-foreground"
-        >{anime.members.size} watching</span
-      >{/if}
-  </div>
-
   {#if anime.closed}
-    <p class="py-8 text-center text-sm text-muted-foreground">
-      This party has ended.
-    </p>
-    {#if canRecreate}<Tip text="Start a new party with the same queue">
+    <div class="flex items-center justify-between gap-3">
+      <p class="min-w-0 truncate text-xs text-muted-foreground">
+        This party has ended{#if anime.show}: {anime.show.title}{/if}
+      </p>
+      {#if canRecreate}<Tip text="Start a new party with the same queue">
         {#snippet children(props)}
           <button
             type="button"
             {...props}
-            class="mx-auto block rounded bg-muted/70 px-3 py-2 text-xs text-foreground hover:bg-muted"
+            class="shrink-0 cursor-pointer rounded-md bg-muted px-2.5 py-1.5 text-xs hover:bg-muted/70"
             onclick={recreate}
             aria-label="Start a new party with the same queue">Start again</button
           >
         {/snippet}
       </Tip>{/if}
-  {:else if anime.show === null || changingShow}
-    <!-- Pick a show. Members search for everyone (the results ride one
-         update), so somebody who has not joined sees Join first. -->
-    <div class="space-y-2">
-      {#if anime.show && changingShow}
-        <button
-          type="button"
-          class="flex items-center gap-1 text-xs text-muted-foreground underline"
-          onclick={() => (changingShow = false)}
-          >
-          <ArrowLeft class="size-3" /> Back to {anime.show.title}
-        </button>
-      {/if}
-      {#if joined}
-        <div class="flex gap-2">
-          <input
-            class="min-w-0 flex-1 rounded border border-input bg-background px-2 py-1 text-xs"
-            disabled={searching || pending !== null}
-            bind:value={query}
-            onkeydown={(event) => {
-              if (event.key === "Enter") void runSearch();
-            }}
-            placeholder="Search AniList"
-            aria-label="Search AniList"
-          /><Tip text="Search">
-            {#snippet children(props)}
-              <button
-                {...props}
-                class="rounded border border-border px-2 text-xs disabled:opacity-60"
-                disabled={searching || pending !== null}
-                onclick={runSearch}
-                aria-label="Search"><Search class="size-4" /></button
-              >
-            {/snippet}
-          </Tip>
-        </div>
-      {/if}
-      {#if error}<p class="text-xs text-destructive">{error}</p>{/if}
-      <!-- The candidates are the party's, not the members': everyone sees
-           what is being picked, only members get to pick. -->
-      {#if anime.results.length}
-          <div class="grid grid-cols-2 gap-2">
-            {#each anime.results as show (show.id)}
-              <button
-                type="button"
-                class="flex items-center gap-2 rounded border border-border p-1 text-left text-xs hover:bg-muted disabled:opacity-60"
-                disabled={pending !== null || !joined}
-                onclick={() => pickShow(show)}
-              >
-                {#if show.image}
-                  <img
-                    src={show.image}
-                    alt=""
-                    class="size-10 shrink-0 rounded object-cover"
-                  />
-                {/if}
-                <span class="min-w-0 flex-1 truncate">{show.title}</span>
-              </button>
-            {/each}
-          </div>
-      {:else if anime.query && !searching}
-        <p class="text-xs text-muted-foreground">Nothing found.</p>
-      {/if}
-      {#if !joined}
-        <p class="py-3 text-center text-sm text-muted-foreground">
-          Join this party to pick a show together.
-        </p>
-      {/if}
     </div>
-  {:else if joined && current}
-    <!-- Watching. -->
-    <div class="space-y-1">
-      {#if tilePresence.count > 0}
-        <!-- ONE renderer at a time: while the call tile plays the party,
-             this card is just a pointer to it. No second player, no muted
-             shadow instance, no split lifecycle. -->
-        <p
-          class="rounded bg-primary/10 px-2 py-2 text-center font-mono text-xs text-primary"
-        >
-          ▶ Rendering in the call
-        </p>
-      {:else}
-        <!-- svelte-ignore a11y_no_static_element_interactions -->
-        <div
-          class="relative"
-          onpointerenter={() => (playerHover = true)}
-          onpointerleave={() => (playerHover = false)}
-        >
-          <AnimePlayer
-            bind:this={player}
-            showId={anime.show?.id ?? null}
-            episode={current.number}
-            {lang}
-            playing={anime.playing}
-            position={transition?.position ?? syncPosition}
-            onPosition={(value) => {
-              localPosition = value;
-              // Same drift correction as the call tile: local only, never
-              // mid-handoff, never into a loading element. watch-drift.ts.
-              if (!playerLoading && !transition) {
-                applyCorrection(
-                  driftCorrection(
-                    stateTick(anime),
-                    clockEstimateFor(anime.tickBy),
-                    anime.tickBy === selfDid,
-                    { position: value, paused: !anime.playing },
-                    Date.now()
-                  )
-                );
-              }
-              // Released once the player is in step, or simply once it is
-              // moving: a slow-starting embed begins late and may never
-              // come within the window, and holding the handoff pinned the
-              // player's position and kept drift correction off for good.
-              // From the live position on, the drift law does the aligning.
-              if (
-                transition &&
-                (handoffIsReadyToRelease(
-                  playerLoading,
-                  value,
-                  transitionPosition,
-                  duration
-                ) ||
-                  (!playerLoading && player?.moving()))
-              ) {
-                syncPosition = value;
-                transition = null;
-              }
-            }}
-            onDuration={(value) => {
-              if (value > 0) duration = value;
-            }}
-            onEnded={ended}
-            onReady={() => (playerLoading = false)}
-            onPlayable={() => (playerLoading = false)}
-            onError={() => (playerLoading = false)}
-            onNeedsClick={(on) => (playerNeedsClick = on)}
-          />
-          <!-- The same synced chrome the call tile renders: center
-               play/pause, transport bar, vignette - revealed on hover. -->
-          <AnimeSyncedControls
-            playing={anime.playing}
-            position={localPosition}
-            duration={rendererDuration}
-            {lang}
-            visible={playerHover && !playerNeedsClick}
-            vignetteBoost
-            queueLabel={anime.currentIndex !== null
-              ? `${anime.currentIndex + 1}/${anime.queue.length}`
-              : ""}
-            onTogglePlay={() => void togglePlayback()}
-            onPrevious={() => void previous()}
-            onSkip={() => void goNext()}
-            onSeek={(p) =>
-              void send({ action: "seek", position: p, atMs: Date.now() })}
-            onSeekBy={(d) => void seekBy(d)}
-            onToggleLang={() => void toggleLang()}
-          />
-        </div>
-        {#if playerLoading}<p class="text-center text-xs text-muted-foreground">
-            Loading player…
-          </p>{/if}
-      {/if}
-      <p class="truncate font-mono text-[11px] text-muted-foreground">
-        {currentLabel}
-      </p>
-    </div>
-  {:else if !joined}
-    <p class="py-5 text-center text-sm text-muted-foreground">
-      Join this party to watch together.
-    </p>
   {:else}
-    <!-- A show and no queue is the moment right after picking: say what
-         comes next, and make the answer the link, rather than leaving the
-         list button in the toolbar below to be discovered. -->
-    <div class="space-y-1">
-      <p class="text-sm text-muted-foreground">
-        The queue is empty.
-        {#if !addOpen}<button
-            type="button"
-            class="text-primary underline"
-            onclick={() => (addOpen = true)}>Add episodes</button
-          >{/if}
-      </p>
-    </div>
-  {/if}
-
-  {#if !anime.closed && anime.show && !changingShow}
-    <!-- The show header. "Change show" only while nothing is queued: the
-         reducer refuses pick-show past that, and offering a button that
-         cannot work is worse than not offering it. -->
-    <div class="flex items-center gap-2 border-t border-border pt-2">
-      {#if anime.show.image}
+    <!-- What is on, and who is here: the frame around the card already says
+         which plugin this is. The poster stands in while no video does. -->
+    <div class="flex items-center gap-3">
+      {#if anime.show?.image && !picking && !(joined && current)}
         <img
           src={anime.show.image}
           alt=""
-          class="size-8 shrink-0 rounded object-cover"
+          class="aspect-[2/3] w-14 shrink-0 rounded-md bg-muted object-cover"
         />
       {/if}
-      <span class="min-w-0 flex-1 truncate text-xs font-medium"
-        >{anime.show.title}</span
-      >
-      {#if joined && anime.queue.length === 0}
+      <div class="min-w-0 flex-1">
+        {#if anime.show && !picking}
+          <a
+            href={`https://myanimelist.net/anime/${anime.show.id}`}
+            target="_blank"
+            rel="noreferrer"
+            class="block truncate text-sm font-semibold hover:underline"
+            >{anime.show.title}</a
+          >
+        {:else}
+          <p class="text-sm font-semibold">Pick a show</p>
+        {/if}
+        <p class="truncate text-xs text-muted-foreground">
+          {#if current}Episode {current.number} ·{/if}
+          {anime.members.size} watching: {listeners.map((l) => l.name).join(", ")}
+        </p>
+      </div>
+      {#if joined && anime.show && !anime.queue.length}
+        <!-- Only while nothing is queued: the reducer refuses pick-show past
+             that. -->
         <button
           type="button"
-          class="shrink-0 text-xs text-muted-foreground underline"
-          onclick={() => (changingShow = true)}>Change show</button
+          class="shrink-0 cursor-pointer rounded-md px-2 py-1.5 text-xs {toolOff}"
+          onclick={() => (changingShow = !changingShow)}
+          >{changingShow ? "Cancel" : "Change show"}</button
         >
       {/if}
+      <!-- With nothing queued there is no row of buttons for it below. -->
+      {#if joined && (picking || !anime.queue.length)}{@render leaveButton()}{/if}
     </div>
-  {/if}
 
-  {#if pending}<p
-      class="rounded bg-muted px-2 py-1 text-xs text-muted-foreground"
-      role="status"
-    >
-      {pending}
-    </p>{/if}
-
-  {#if !anime.closed && joined && anime.show && !changingShow}<div
-      class="space-y-1"
-    >
-      {#if !overlayControls}
-        <input
-          class="w-full"
-          type="range"
-          min="0"
-          max={rendererDuration || 0}
-          step="1"
-          value={displayedPosition}
-          disabled={rendererDuration <= 0}
-          onchange={commitSeek}
-          oninput={(event) => {
-            seekValue = Number(event.currentTarget.value);
-            seeking = true;
+    {#if picking}
+      <!-- Members search for everyone (the results ride one update). The
+           candidates are the party's: everyone sees what is being picked,
+           only members get to pick. -->
+      {#if joined}
+        <form
+          class="flex gap-1.5"
+          onsubmit={(event) => {
+            event.preventDefault();
+            void runSearch();
           }}
-          aria-label="Seek episode"
-        />
-        <div
-          class="-mt-2 pb-1 text-right font-mono text-[11px] text-muted-foreground"
         >
-          {formatTime(displayedPosition)} / {formatTime(rendererDuration)}
-        </div>
-      {/if}
-      <div class="space-y-2 text-xs">
-        <div class="flex items-center gap-2">
-          <div class="flex gap-2">
-            {#if !overlayControls}
-              <Tip text="Previous episode">
-                {#snippet children(props)}
-                  <button
-                    {...props}
-                    class="rounded border border-border px-3 py-2 disabled:opacity-60"
-                    disabled={pending !== null}
-                    onclick={previous}
-                    aria-label="Previous episode"
-                    ><SkipBack class="size-4" /></button
-                  >
-                {/snippet}
-              </Tip>
-              <Tip text={anime.playing ? "Pause" : "Play"}>
-                {#snippet children(props)}
-                  <button
-                    {...props}
-                    class="rounded bg-primary px-3 py-2 text-primary-foreground disabled:opacity-60"
-                    disabled={pending !== null}
-                    onclick={togglePlayback}
-                    aria-label={anime.playing ? "Pause" : "Play"}
-                    >{#if anime.playing}<Pause class="size-4" />{:else}<Play
-                        class="size-4"
-                      />{/if}</button
-                  >
-                {/snippet}
-              </Tip>
-              <Tip text="Skip">
-                {#snippet children(props)}
-                  <button
-                    {...props}
-                    class="rounded border border-border px-3 py-2 disabled:opacity-60"
-                    disabled={pending !== null}
-                    onclick={goNext}
-                    aria-label="Skip"><SkipForward class="size-4" /></button
-                  >
-                {/snippet}
-              </Tip>
-            {/if}
-            <Tip text={queueOpen ? "Hide queue" : "Show queue"}>
-              {#snippet children(props)}
-                <button
-                  {...props}
-                  class="rounded border px-3 py-2 transition-colors {queueButtonClass(
-                    queueOpen
-                  )}"
-                  onclick={() => (queueOpen = !queueOpen)}
-                  aria-label={queueOpen ? "Hide queue" : "Show queue"}
-                  ><List class="size-4" /></button
-                >
-              {/snippet}
-            </Tip>
-            <Tip text={addOpen ? "Hide episodes" : "Add episodes"}>
-              {#snippet children(props)}
-                <button
-                  {...props}
-                  class="rounded border px-3 py-2 transition-colors {queueButtonClass(
-                    addOpen
-                  )}"
-                  onclick={() => (addOpen = !addOpen)}
-                  aria-label={addOpen ? "Hide episodes" : "Add episodes"}
-                  ><ListPlus class="size-4" /></button
-                >
-              {/snippet}
-            </Tip>
-          </div>
-          <div class="ml-auto flex gap-2">
-            {#if selfDid === anime.ownerDid}<Tip text="Disband party">
-                {#snippet children(props)}
-                  <button
-                    {...props}
-                    class="rounded border border-destructive px-3 py-2 text-destructive disabled:opacity-60"
-                    disabled={pending !== null}
-                    onclick={() => send({ action: "close" }, "Disbanding party…")}
-                    aria-label="Disband party"
-                    ><CircleOff class="size-4" /></button
-                  >
-                {/snippet}
-              </Tip>{:else}<Tip text="Leave party">
-                {#snippet children(props)}
-                  <button
-                    {...props}
-                    class="rounded border border-border px-3 py-2 disabled:opacity-60"
-                    disabled={pending !== null}
-                    onclick={() => send({ action: "leave" }, "Leaving party…")}
-                    aria-label="Leave party"
-                    ><LogOut class="size-4" /></button
-                  >
-                {/snippet}
-              </Tip>{/if}
-          </div>
-        </div>
-      </div>
-      {#if atLatest}
-        <p class="text-[11px] text-muted-foreground">You're on the latest episode. More may appear here if the show is still airing.</p>
-      {/if}
-    </div>
-    {#if queueOpen}
-      <div
-        class="queue-list max-h-52 space-y-1 overflow-y-scroll pr-1"
-        style="max-height: 13rem; overflow-y: scroll; scrollbar-gutter: stable;"
-      >
-        {#if !anime.queue.length}
-          <p class="text-xs text-muted-foreground">Nothing queued yet.</p>
-        {/if}
-        {#each anime.queue as episode, index (episode.number)}<div
-            class="flex items-center justify-between gap-2 text-xs"
+          <input
+            class="h-8 min-w-0 flex-1 rounded-md border border-input bg-background px-2 text-xs"
+            disabled={searching || pending !== null}
+            bind:value={query}
+            placeholder="Search for a show"
+            aria-label="Search for a show"
+          />
+          <button
+            class="h-8 shrink-0 cursor-pointer rounded-md bg-muted px-3 text-xs hover:bg-muted/70 disabled:opacity-60"
+            disabled={searching || pending !== null}>Search</button
           >
+        </form>
+      {/if}
+      {#if error}<p class="text-xs text-destructive">{error}</p>{/if}
+      {#if anime.results.length}
+        <div class="list grid max-h-80 grid-cols-3 gap-2 overflow-y-auto">
+          {#each anime.results as show (show.id)}
             <button
-              class="min-w-0 flex-1 truncate text-left text-primary underline disabled:opacity-60"
-              disabled={pending !== null}
-              onclick={() =>
-                send({ action: "select", index }, "Changing episode…")}
-              >#{index + 1} Episode {episode.number}</button
-            ><Tip text="Remove episode">
-              {#snippet children(props)}
-                <button
-                  {...props}
-                  class="shrink-0 text-destructive disabled:opacity-60"
-                  disabled={pending !== null}
-                  onclick={() =>
-                    send({ action: "remove", index }, "Removing episode…")}
-                  aria-label="Remove episode"><Trash2 class="size-4" /></button
-                >
-              {/snippet}
-            </Tip>
-          </div>{/each}
-      </div>
+              type="button"
+              class="min-w-0 rounded-md p-1 text-left text-xs enabled:cursor-pointer enabled:hover:bg-muted"
+              disabled={pending !== null || !joined}
+              title={show.title}
+              onclick={() => pickShow(show)}
+            >
+              <span class="block aspect-[2/3] w-full overflow-hidden rounded bg-muted">
+                {#if show.image}
+                  <img src={show.image} alt="" class="size-full object-cover" />
+                {/if}
+              </span>
+              <span class="mt-1 line-clamp-2 h-8 leading-4">{show.title}</span>
+            </button>
+          {/each}
+        </div>
+      {:else if anime.query && !searching}
+        <p class="text-xs text-muted-foreground">Nothing found.</p>
+      {/if}
     {/if}
-    {#if addOpen}
-      <div class="space-y-2">
-        {#if episodesLoading}
-          <p class="text-xs text-muted-foreground">Reading the episode list…</p>
+
+    {#if !joined}
+      <button
+        type="button"
+        class="flex w-full cursor-pointer items-center justify-center gap-2 rounded-md bg-primary px-3 py-2 text-xs font-medium text-primary-foreground hover:bg-primary/90 disabled:opacity-60"
+        disabled={pending !== null}
+        onclick={join}><LogIn class="size-4" />Join party</button
+      >
+    {:else}
+      {#if current && !picking}
+        {#if tilePresence.count > 0}
+          <!-- ONE renderer at a time: while the call tile plays the party,
+               this card only steers it. No second player, no split
+               lifecycle. -->
+          <p class="text-xs text-primary">Playing in the call</p>
+          {@render controls(true)}
+        {:else}
+          <!-- svelte-ignore a11y_no_static_element_interactions -->
+          <div
+            class="relative"
+            onpointerenter={() => (playerHover = true)}
+            onpointerleave={() => (playerHover = false)}
+          >
+            <AnimePlayer
+              bind:this={player}
+              showId={anime.show?.id ?? null}
+              episode={current.number}
+              {lang}
+              playing={anime.playing}
+              position={transition?.position ?? syncPosition}
+              onPosition={(value) => {
+                localPosition = value;
+                // Same drift correction as the call tile: local only, never
+                // mid-handoff, never into a loading element. watch-drift.ts.
+                if (!playerLoading && !transition) {
+                  applyCorrection(
+                    driftCorrection(
+                      stateTick(anime),
+                      clockEstimateFor(anime.tickBy),
+                      anime.tickBy === selfDid,
+                      { position: value, paused: !anime.playing },
+                      Date.now()
+                    )
+                  );
+                }
+                // Released once the player is in step, or simply once it is
+                // moving: a slow-starting embed begins late and may never
+                // come within the window, and holding the handoff pinned the
+                // player's position and kept drift correction off for good.
+                // From the live position on, the drift law does the aligning.
+                if (
+                  transition &&
+                  (handoffIsReadyToRelease(
+                    playerLoading,
+                    value,
+                    transitionPosition,
+                    duration
+                  ) ||
+                    (!playerLoading && player?.moving()))
+                ) {
+                  syncPosition = value;
+                  transition = null;
+                }
+              }}
+              onDuration={(value) => {
+                if (value > 0) duration = value;
+              }}
+              onEnded={ended}
+              onReady={() => (playerLoading = false)}
+              onPlayable={() => (playerLoading = false)}
+              onError={() => (playerLoading = false)}
+              onNeedsClick={(on) => (playerNeedsClick = on)}
+            />
+            {#if playerLoading}
+              <div
+                class="pointer-events-none absolute inset-0 z-10 grid place-items-center"
+                role="status"
+                aria-label="Loading player"
+              >
+                <LoaderCircle class="size-6 animate-spin text-white/70" />
+              </div>
+            {/if}
+            {@render controls(false)}
+          </div>
         {/if}
-        {#if episodesError}
-          <p class="text-xs text-destructive">{episodesError}</p>
-        {/if}
-        {#if unqueued.length}
+      {/if}
+
+      {#if anime.queue.length && !picking}
+      <div class="flex items-center gap-1">
+            <button
+              type="button"
+              class="{tool} gap-1.5 text-xs {panel === 'queue' ? toolOn : toolOff}"
+              onclick={() => (panel = panel === "queue" ? null : "queue")}
+              aria-expanded={panel === "queue"}
+              aria-label={panel === "queue" ? "Hide queue" : "Show queue"}
+              ><List class="size-4" />Queue <span class="tabular-nums opacity-70"
+                >{anime.currentIndex !== null
+                  ? `${anime.currentIndex + 1}/${anime.queue.length}`
+                  : anime.queue.length}</span
+              ></button
+            >
           <button
             type="button"
-            class="rounded border border-border px-2 py-1 text-xs hover:bg-muted disabled:opacity-60"
-            disabled={pending !== null}
-            onclick={() => addEpisodes(episodeList)}
-            >{anime.queue.length ? "Add the rest" : "Add all"} ({unqueued.length})</button
+            class="{tool} gap-1.5 text-xs {addOpen ? toolOn : toolOff}"
+            onclick={() => (panel = addOpen ? null : "add")}
+            aria-expanded={addOpen}
+            aria-label={addOpen ? "Hide episodes" : "Add episodes"}
+            ><ListPlus class="size-4" />Episodes</button
           >
-        {/if}
-        <div
-          class="queue-list max-h-52 space-y-1 overflow-y-scroll pr-1"
-          style="max-height: 13rem; overflow-y: scroll; scrollbar-gutter: stable;"
-        >
-          {#each episodeList as episode (episode.number)}<div
-              class="flex items-center justify-between gap-2 text-xs"
-            >
-              <span class="min-w-0 flex-1 truncate"
-                >Episode {episode.number}</span
+        {@render leaveButton()}
+      </div>
+      {/if}
+
+      {#if anime.show && !picking}
+        {#if panel === "queue" && anime.queue.length}
+          <div class="list max-h-56 overflow-y-auto" bind:this={queueList}>
+            {#each anime.queue as episode, index (episode.number)}
+              {@const isCurrent = index === anime.currentIndex}
+              <div
+                data-current={isCurrent || undefined}
+                class="group/row flex items-center gap-1 rounded-md pr-1 {isCurrent
+                  ? 'bg-primary/10'
+                  : 'hover:bg-muted/60'}"
               >
-              {#if queuedNumbers.has(episode.number)}
-                <span class="shrink-0 text-muted-foreground">Queued</span>
-              {:else}
-                <Tip text="Add episode {episode.number}">
+                <button
+                  class="min-w-0 flex-1 cursor-pointer truncate px-2 py-1.5 text-left text-xs disabled:opacity-60 {isCurrent
+                    ? 'font-medium text-primary'
+                    : ''}"
+                  disabled={pending !== null}
+                  aria-current={isCurrent || undefined}
+                  onclick={() => send({ action: "select", index }, "Changing episode…")}
+                  >Episode {episode.number}</button
+                >
+                <Tip text="Remove from queue">
                   {#snippet children(props)}
                     <button
                       {...props}
-                      class="shrink-0 text-primary disabled:opacity-60"
+                      class="shrink-0 cursor-pointer rounded p-1.5 text-muted-foreground hover:text-destructive focus-visible:opacity-100 disabled:opacity-60 [@media(hover:hover)]:opacity-0 [@media(hover:hover)]:group-hover/row:opacity-100"
                       disabled={pending !== null}
-                      onclick={() => addEpisodes([episode])}
-                      aria-label="Add episode {episode.number}"
-                      ><ListPlus class="size-4" /></button
+                      onclick={() => send({ action: "remove", index }, "Removing episode…")}
+                      aria-label="Remove episode {episode.number}"
+                      ><Trash2 class="size-3.5" /></button
                     >
                   {/snippet}
                 </Tip>
+              </div>
+            {/each}
+          </div>
+        {:else if addOpen}
+          {#if episodesLoading}
+            <p class="text-xs text-muted-foreground">Reading the episode list…</p>
+          {:else if episodesError}
+            <p class="text-xs text-destructive">{episodesError}</p>
+          {:else}
+            <div class="flex items-center justify-between gap-2">
+              <p class="text-xs text-muted-foreground">
+                {unqueued.length ? "Click an episode to queue it" : "Every episode is queued"}
+              </p>
+              {#if unqueued.length}
+                <button
+                  type="button"
+                  class="shrink-0 cursor-pointer rounded-md bg-muted px-2.5 py-1.5 text-xs hover:bg-muted/70 disabled:opacity-60"
+                  disabled={pending !== null}
+                  onclick={() => addEpisodes(episodeList)}
+                  >{anime.queue.length ? "Add the rest" : "Add all"} ({unqueued.length})</button
+                >
               {/if}
-            </div>{/each}
-        </div>
-      </div>
-    {/if}{/if}{#if !anime.closed && !joined}<Tip text="Join party">
-      {#snippet children(props)}
-        <button
-          {...props}
-          class="rounded bg-primary px-3 py-2 text-xs text-primary-foreground disabled:opacity-60"
-          disabled={pending !== null}
-          onclick={join}
-          aria-label="Join party"><LogIn class="size-4" /></button
-        >
-      {/snippet}
-    </Tip>{/if}
-  <div
-    class="grid {anime.closed
-      ? 'grid-cols-1'
-      : 'grid-cols-2'} gap-3 border-t border-border pt-2 text-xs text-muted-foreground"
-  >
-    <div>
-      <div class="mb-1 font-medium text-card-foreground">Activity</div>
-      {#each anime.activity.slice(-4) as event, index (`${event.senderName}-${index}`)}<div
-        >
-          {event.senderName}
-          {event.action}{#if event.episode !== null}&nbsp;episode {event.episode}{/if}
-        </div>{/each}
-    </div>
-    {#if !anime.closed}<div>
-        <div class="mb-1 font-medium text-card-foreground">Party members</div>
-        {#each listeners as listener (listener.did)}<div class="truncate">
-            {listener.name}
-          </div>{/each}
-      </div>{/if}
-  </div>
+            </div>
+            <div
+              class="list grid max-h-44 grid-cols-[repeat(auto-fill,minmax(2.75rem,1fr))] gap-1 overflow-y-auto"
+            >
+              {#each episodeList as episode (episode.number)}
+                {@const queued = queuedNumbers.has(episode.number)}
+                <button
+                  type="button"
+                  class="h-8 rounded-md text-xs tabular-nums {queued
+                    ? 'bg-primary/10 text-primary'
+                    : 'cursor-pointer bg-muted/60 hover:bg-muted disabled:opacity-60'}"
+                  disabled={queued || pending !== null}
+                  onclick={() => addEpisodes([episode])}
+                  aria-label={queued
+                    ? `Episode ${episode.number}, queued`
+                    : `Add episode ${episode.number}`}>{episode.number}</button
+                >
+              {/each}
+            </div>
+          {/if}
+        {/if}
+      {/if}
+    {/if}
+
+    <!-- One line that is always there, so news never moves the card. -->
+    <p class="h-4 truncate text-[11px] leading-4 text-muted-foreground" role="status">
+      {#if pending}{pending}{:else if searching}Searching…{:else if joined && atLatest}Latest
+        episode so far. New ones show up here as they air.{:else if latest}{latest.senderName}
+        {latest.action}{#if latest.action === "picked"}&nbsp;{anime.show?.title}{:else if latest.episode !== null}&nbsp;episode {latest.episode}{/if}{/if}
+    </p>
+  {/if}
 </div>
 
+{#snippet leaveButton()}
+  <Tip text={selfDid === anime.ownerDid ? "Disband party" : "Leave party"}>
+    {#snippet children(props)}
+      <button
+        {...props}
+        class="{tool} ml-auto text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
+        disabled={pending !== null}
+        onclick={() =>
+          selfDid === anime.ownerDid
+            ? send({ action: "close" }, "Disbanding party…")
+            : send({ action: "leave" }, "Leaving party…")}
+        aria-label={selfDid === anime.ownerDid ? "Disband party" : "Leave party"}
+        >{#if selfDid === anime.ownerDid}<CircleOff class="size-4" />{:else}<LogOut
+            class="size-4"
+          />{/if}</button
+      >
+    {/snippet}
+  </Tip>
+{/snippet}
+
+{#snippet controls(docked: boolean)}
+  <AnimeSyncedControls
+    playing={anime.playing}
+    position={rendererPosition}
+    duration={rendererDuration}
+    {lang}
+    visible={playerHover && !playerNeedsClick}
+    {docked}
+    onTogglePlay={() => void togglePlayback()}
+    onPrevious={() => void previous()}
+    onSkip={() => void goNext()}
+    onSeek={(position) => void seekTo(position)}
+    onSeekBy={(d) => void seekBy(d)}
+    onToggleLang={docked ? undefined : () => void toggleLang()}
+  />
+{/snippet}
+
 <style>
-  .queue-list {
+  .list {
     scrollbar-color: hsl(var(--muted-foreground) / 0.7) transparent;
     scrollbar-width: thin;
-  }
-
-  .queue-list::-webkit-scrollbar {
-    width: 8px;
-  }
-
-  .queue-list::-webkit-scrollbar-thumb {
-    background: hsl(var(--muted-foreground) / 0.7);
-    border-radius: 999px;
   }
 </style>

@@ -24,14 +24,14 @@ the title), so a wrong Bocchi costs a click rather than a new party.
 
 Then, on the card:
 
-1. **Join** the party. Only members can search, pick, queue or control it.
-2. **Add episodes** opens the show's episode list: every episode that has
-   aired, as AniList counts them. The empty queue links straight to it. Add
-   one at a time, or "Add all" (which becomes "Add the rest" once some are
-   queued). Episodes already in the room's queue are marked and skipped.
+1. **Join party.** Only members can search, pick, queue or control it.
+2. **Episodes** shows every episode that has aired, as AniList counts
+   them; it is open by itself while nothing is queued. Click a number to
+   queue it, or "Add all" (which becomes "Add the rest" once some are
+   queued). Episodes already in the room's queue are highlighted and skipped.
 3. The first batch starts playing straight away, so a season begins before
    the rest of it has finished queueing.
-4. **Show queue** lists what is lined up: click a row to jump the whole
+4. **Queue** lists what is lined up: click a row to jump the whole
    party to that episode, or the bin to drop it.
 
 Party members can queue episodes, select a numbered one, remove it, go to
@@ -48,12 +48,16 @@ Sub/Dub, which is yours alone and says so.
 In a call the party is a tile in the grid rather than a card in the chat.
 Only one surface plays at a time: whichever one is rendering holds the
 lock-screen controls too, and joining or leaving a call hands the live
-position over rather than restarting the episode.
+position over rather than restarting the episode. While the tile plays, the
+card keeps the same controls under "Playing in the call".
 
 The host can disband the party. A participant may join only one Anime Party
 in the same room at a time; refreshing or leaving removes that participant.
 If the host disconnects, members wait fifteen seconds before closing the
-party and cancel that close if the host reconnects.
+party and cancel that close if the host reconnects. In a call, the
+party has a tile while someone in it is in the call, and the host can disband
+it from the tile's right-click menu. A party its host left behind with nobody
+in it closes when they next join a call.
 
 After a party closes, its creator can press **Start again** on their latest
 closed party in that room to open a new one with the same show and queue,
@@ -152,7 +156,7 @@ The relay carries no video, so a party costs the instance no bandwidth.
 
 The first time an episode is played its video can take a while to start,
 sometimes over thirty seconds: the embed's video host is slow on an episode
-nobody has pulled recently. The card says "Loading player…" until it moves.
+nobody has pulled recently. The card shows a spinner until it moves.
 Later plays of the same episode start in about a second.
 
 ## Fragility

@@ -5,6 +5,7 @@ import AnimeCallTile from "./AnimeCallTile.svelte";
 import AnimeWidget from "./AnimeWidget.svelte";
 import { search, showById, showIdFromUrl } from "./anilist";
 import { initialState, QUERY_CAP, reduce, type AnimeState } from "./logic";
+import { isAbandoned } from "./party-watch";
 
 export default definePlugin({
   manifest,
@@ -17,11 +18,32 @@ export default definePlugin({
     return !!s && !s.closed && s.members.has(selfDid);
   },
   // In a call the party is a stream tile, not a chat card: everyone renders
-  // the video locally and only queue/playback state syncs. PURE predicate:
-  // every client shows/hides the tile on the same folded state.
-  callTileActive: (cardState: unknown) => {
+  // the video locally and only queue/playback state syncs. Only while
+  // someone in the party is in the call: a party its members have all left
+  // used to keep its tile for good. Hosts from before `people` decide on the
+  // state alone.
+  callTileActive: (cardState: unknown, people?: { inCall: ReadonlySet<string>; joined: boolean }) => {
     const s = cardState as AnimeState | undefined;
-    return !!s && !s.closed && s.queue.length > 0;
+    if (!s || s.closed || !s.queue.length) return false;
+    return !people || people.joined || [...s.members.keys()].some((did) => people.inCall.has(did));
+  },
+  onCallJoin: ({ cardId, cardState, host }: { cardId: string; cardState: unknown; host: HostApi }) => {
+    const s = cardState as AnimeState | undefined;
+    if (s && isAbandoned(cardId, s, host))
+      host.sendUpdate(cardId, { action: "close" }).catch(() => {});
+  },
+  callTileMenu: ({ card, cardState, host }) => {
+    const s = cardState as AnimeState | undefined;
+    if (!s || s.closed || s.ownerDid !== host.selfDid()) return [];
+    return [
+      {
+        id: "disband",
+        label: "Disband party",
+        icon: "lucide:circle-off",
+        danger: true,
+        run: () => host.sendUpdate(card.id, { action: "close" }),
+      },
+    ];
   },
   // The host renders these in the transmissions-style audience chip.
   callTileViewers: (cardState: unknown) => {

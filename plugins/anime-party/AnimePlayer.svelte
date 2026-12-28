@@ -615,7 +615,7 @@
         {src}
         title="Anime player"
         allow="autoplay; fullscreen"
-        class="block aspect-video min-h-[200px] w-full min-w-[200px] overflow-hidden rounded-md border border-border bg-black"
+        class="block aspect-video min-h-[200px] w-full min-w-[200px] overflow-hidden rounded-md bg-black"
         class:pointer-events-auto={passThrough}
       ></iframe>
     {/key}
