@@ -183,32 +183,38 @@ export const reduce = function (
   return state;
 };
 
-/**
- * Rows the spinning list shows, and how many of them there always are.
- *
- * The card used to take a slice around the index, which gave three rows at
- * the top of the pool, five in the middle and fewer at the bottom - so it
- * changed height on almost every frame of the animation and shoved the rest
- * of the chat down. A window that WRAPS is the same size wherever the index
- * sits, which is what stops the card moving.
- *
- * The highlighted row is always the middle one, so the caller highlights by
- * position rather than by comparing appids - a pool shorter than the window
- * repeats entries, and then more than one would match.
- */
-export const ROLL_ROWS = 5;
-
-export function rollWindow(
-  pool: readonly number[],
-  index: number,
-  rows = ROLL_ROWS
-): number[] {
+/** `count` games spread evenly over the pool, repeating a pool smaller than
+ *  that: what the card shows before a spin. */
+export function sampleGames(pool: readonly number[], count: number): number[] {
   const n = pool.length;
-  if (n === 0 || rows <= 0) return [];
-  const middle = Math.floor(rows / 2);
-  return Array.from({ length: rows }, (_, i) => {
-    // + n * rows keeps the modulo positive however far left of zero it lands.
-    const at = (index - middle + i + n * rows) % n;
-    return pool[at];
-  });
+  if (n === 0) return [];
+  return Array.from({ length: count }, (_, i) =>
+    n >= count ? pool[Math.floor((i * n) / count)] : pool[i % n]
+  );
+}
+
+/** What rolls past in a spin: games from the pool, then the winner, which
+ *  shows up nowhere before the end so the reel never seems to pass it. */
+export function reelGames(
+  pool: readonly number[],
+  winner: number,
+  count = 24
+): number[] {
+  const others = pool.filter((id) => id !== winner);
+  return [...sampleGames(others, count - 1), winner];
+}
+
+/**
+ * What a spin draws from. Multiplayer only drops the games known NOT to be,
+ * so a game nobody could look up stays in rather than silently vanishing;
+ * with none left it is every shared game.
+ */
+export function spinPool(
+  common: number[],
+  multiplayerOnly: boolean,
+  isMultiplayer: (appid: number) => boolean | undefined
+): number[] {
+  if (!multiplayerOnly) return common;
+  const pool = common.filter((id) => isMultiplayer(id) !== false);
+  return pool.length ? pool : common;
 }

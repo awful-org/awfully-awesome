@@ -1,9 +1,8 @@
 # Steam roulette
 
-Everyone links their Steam library; the card intersects them, filters to
-multiplayer by default (co-op, online pvp, mmo - toggleable), and one spin
-picks a game you all own. First spin wins, the winner is deterministic on
-every client, and the result shows the game's store page art.
+Everyone links their Steam library; the card finds the games you all own,
+keeps the multiplayer ones by default, and one spin picks one. First spin
+wins, and everyone's reel lands on the same game.
 
 ## Usage
 
@@ -12,9 +11,14 @@ every client, and the result shows the game's store page art.
 ```
 
 Each member pastes their Steam profile (full url, vanity name, or id64)
-into the card and hits Link - the "Open my Steam profile" button lands on
-your own profile so you can copy the address. With two or more complete libraries the card
-shows the common count and a Spin button.
+into the card and hits Link - "Open your profile" lands on your own, so you
+can copy the address. With two or more libraries linked the card shows the
+games in the pot and a Spin button. Linked the wrong profile? The x on your
+own name takes it out again.
+
+"Multiplayer" (co-op, online pvp, mmo) is on by default; turn it off to spin
+over every shared game. A game Steam says nothing about stays out; one that
+could not be looked up stays in.
 
 Steam profiles must have **game details set to public**
 (Steam > Profile > Privacy settings) or the library comes back empty.
@@ -33,13 +37,13 @@ The card talks to Steam through the instance relay's plugin proxy, so the
 operator must set on the relay:
 
 ```
-PLUGIN_PROXY_HOSTS=api.steampowered.com,store.steampowered.com
-PLUGIN_PROXY_SECRETS=STEAM@api.steampowered.com=<steam web api key>
+PLUGIN_PROXY_HOSTS=api.steampowered.com
+PLUGIN_PROXY_SECRETS=STEAM@api.steampowered.com?key=<steam web api key>
 ```
 
-store.steampowered.com powers the multiplayer filter (per-game category
-lookup, no key needed). Without it the filter cannot resolve and spins run
-over all common games.
+The older `STEAM@api.steampowered.com=<key>` form no longer works: the relay
+ignores it and the card says the instance is not set up. Versions before
+1.2.0 also needed `store.steampowered.com`; this one does not.
 
 Get a key at https://steamcommunity.com/dev/apikey (any domain value
 works). Without these the card says the instance is not set up instead of
@@ -52,3 +56,5 @@ failing silently.
 - The relay operator can see which Steam profiles get looked up (the proxy
   brokers the fetch a browser cannot make itself). The API key never
   reaches clients.
+- Game pictures load from Steam's own servers in the browser of everyone who
+  has the card on screen.

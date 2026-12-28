@@ -5,7 +5,7 @@
  *
  * Instance requirements (see the repo README):
  *   PLUGIN_PROXY_HOSTS=api.steampowered.com
- *   PLUGIN_PROXY_SECRETS=STEAM@api.steampowered.com=<your steam web api key>
+ *   PLUGIN_PROXY_SECRETS=STEAM@api.steampowered.com?key=<your steam web api key>
  */
 // Asked for per request, never hoisted into a module-level const.
 //
@@ -51,9 +51,17 @@ export function parseProfileInput(q: string): { steamId?: string; vanity?: strin
   }
 }
 
+/** The relay's proxy takes 10 requests a minute from one address. */
+export class RateLimitedError extends Error {
+  constructor() {
+    super("Too many Steam lookups. Try again in a minute.");
+  }
+}
+
 async function proxyJson<T>(upstream: string): Promise<T> {
   const res = await fetch(proxied(upstream));
   if (res.status === 204) throw new Error("unconfigured");
+  if (res.status === 429) throw new RateLimitedError();
   if (!res.ok) throw new Error("Steam lookup failed");
   return (await res.json()) as T;
 }
@@ -95,18 +103,64 @@ export function chunkAppids(games: OwnedGame[], size = 350): number[][] {
 /** Steam category ids that mean "playable together". */
 const MP_CATEGORIES = new Set([1, 9, 20, 36, 38]); // multi, co-op, mmo, online pvp, online co-op
 
+export interface GameInfo {
+  name: string;
+  multiplayer: boolean;
+  /** The store header's path under ART_BASE; absent when Steam gave none. */
+  art?: string;
+}
+
+const ART_BASE = "https://shared.cloudflare.steamstatic.com/store_item_assets/";
+
+/** Header art, 460x215. The plain address works for most games, so it stands
+ *  in for one that was never looked up. */
+export function headerUrl(appid: number, info?: GameInfo): string {
+  return info?.art
+    ? ART_BASE + info.art
+    : `https://cdn.cloudflare.steamstatic.com/steam/apps/${appid}/header.jpg`;
+}
+
+interface StoreItem {
+  id?: number;
+  success?: number;
+  name?: string;
+  categories?: { supported_player_categoryids?: number[] };
+  assets?: { asset_url_format?: string; header?: string };
+}
+
+/** Keeps the request, encoded twice on its way through the proxy, near 3 KB. */
+export const INFO_BATCH = 75;
+
+export function parseGameInfo(items: StoreItem[]): Map<number, GameInfo> {
+  const out = new Map<number, GameInfo>();
+  for (const item of items) {
+    if (typeof item.id !== "number") continue;
+    const { asset_url_format: format, header } = item.assets ?? {};
+    out.set(item.id, {
+      name: item.success === 1 ? (item.name ?? "") : "",
+      multiplayer: (item.categories?.supported_player_categoryids ?? []).some((c) =>
+        MP_CATEGORIES.has(c)
+      ),
+      ...(format && header ? { art: format.replace("${FILENAME}", header) } : {}),
+    });
+  }
+  return out;
+}
+
 /**
- * Whether one app is multiplayer, via the store appdetails endpoint. One
- * call per app by API design; the instance needs store.steampowered.com in
- * PLUGIN_PROXY_HOSTS. Cache results - appdetails rate limits hard.
+ * Name, art and player categories for up to INFO_BATCH games in one request.
+ * The store's own appdetails answers one game at a time, which the proxy's
+ * limit turned into minutes for a shared library. Needs no key.
  */
-export async function fetchIsMultiplayer(appid: number): Promise<boolean> {
-  const data = await proxyJson<
-    Record<string, { success?: boolean; data?: { categories?: Array<{ id: number }> } }>
-  >(
-    "https://store.steampowered.com/api/appdetails?filters=categories&appids=" + appid
+export async function fetchGameInfo(appids: number[]): Promise<Map<number, GameInfo>> {
+  const query = {
+    ids: appids.map((appid) => ({ appid })),
+    context: { language: "english", country_code: "US" },
+    data_request: { include_assets: true },
+  };
+  const data = await proxyJson<{ response?: { store_items?: StoreItem[] } }>(
+    "https://api.steampowered.com/IStoreBrowseService/GetItems/v1/?input_json=" +
+      encodeURIComponent(JSON.stringify(query))
   );
-  const entry = data[String(appid)];
-  if (!entry?.success) return false;
-  return (entry.data?.categories ?? []).some((c) => MP_CATEGORIES.has(c.id));
+  return parseGameInfo(data.response?.store_items ?? []);
 }

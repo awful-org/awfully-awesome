@@ -2,10 +2,11 @@ import { describe, expect, it } from "vitest";
 import {
   initialState,
   reduce,
-  ROLL_ROWS,
-  rollWindow,
+  reelGames,
+  sampleGames,
   sampleSpinPool,
   SPIN_POOL_CAP,
+  spinPool,
   type RouletteState,
 } from "./logic";
 
@@ -104,36 +105,40 @@ describe("sampleSpinPool", () => {
   });
 });
 
-describe("the spinning window", () => {
+describe("the reel", () => {
   const pool = [10, 20, 30, 40, 50, 60, 70];
 
-  it("is the same size wherever the index is", () => {
-    // The bug it replaces: a slice gave three rows near the start and five in
-    // the middle, so the card changed height on almost every frame and shoved
-    // the chat below it around.
-    for (let i = 0; i < pool.length; i++) {
-      expect(rollWindow(pool, i)).toHaveLength(ROLL_ROWS);
+  it("ends on the winner and never shows it earlier", () => {
+    for (const winner of pool) {
+      const reel = reelGames(pool, winner);
+      expect(reel).toHaveLength(24);
+      expect(reel.at(-1)).toBe(winner);
+      expect(reel.slice(0, -1)).not.toContain(winner);
     }
   });
 
-  it("centres the index, so the middle row is the one that won", () => {
-    expect(rollWindow(pool, 3)).toEqual([20, 30, 40, 50, 60]);
-    expect(rollWindow(pool, 3)[Math.floor(ROLL_ROWS / 2)]).toBe(pool[3]);
+  it("is just the winner when it was the only game", () => {
+    expect(reelGames([10], 10)).toEqual([10]);
   });
 
-  it("wraps at both ends rather than running short", () => {
-    expect(rollWindow(pool, 0)).toEqual([60, 70, 10, 20, 30]);
-    expect(rollWindow(pool, 6)).toEqual([50, 60, 70, 10, 20]);
+  it("spreads its picks over a big pool and repeats a small one", () => {
+    const big = Array.from({ length: 90 }, (_, i) => i);
+    expect(sampleGames(big, 9)).toEqual([0, 10, 20, 30, 40, 50, 60, 70, 80]);
+    expect(sampleGames([1, 2], 4)).toEqual([1, 2, 1, 2]);
+    expect(sampleGames([], 9)).toEqual([]);
+  });
+});
+
+describe("what a spin draws from", () => {
+  const flags = new Map([[1, true], [2, false]]);
+  const known = (id: number) => flags.get(id);
+
+  it("drops single-player games and keeps the ones nobody could look up", () => {
+    expect(spinPool([1, 2, 3], true, known)).toEqual([1, 3]);
   });
 
-  it("fills the window from a pool smaller than it", () => {
-    // Two entries repeat to fill five rows, which is why the card keys those
-    // rows by position: keying by appid would be a duplicate-key error.
-    expect(rollWindow([1, 2], 0)).toHaveLength(ROLL_ROWS);
-    expect(new Set(rollWindow([1, 2], 0))).toEqual(new Set([1, 2]));
-  });
-
-  it("has nothing to show for an empty pool", () => {
-    expect(rollWindow([], 0)).toEqual([]);
+  it("is every shared game with the filter off, or when it leaves none", () => {
+    expect(spinPool([1, 2, 3], false, known)).toEqual([1, 2, 3]);
+    expect(spinPool([2], true, known)).toEqual([2]);
   });
 });

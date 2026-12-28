@@ -1,16 +1,21 @@
 <script lang="ts">
-  import { Button } from "$lib/components/ui/button";
+  import { untrack } from "svelte";
+  import { LoaderCircle, Users, X } from "@lucide/svelte";
   import type { Message } from "$lib/transport/transport.svelte";
   import type { HostApi } from "$lib/plugins/api";
+  import { Tip } from "$lib/plugins/ui";
   import {
+    appidsOf,
     commonGames,
     isComplete,
-    ROLL_ROWS,
-    rollWindow as rollWindow_,
+    reelGames,
+    sampleGames,
     sampleSpinPool,
+    spinPool,
     type RouletteState,
   } from "./logic";
-  import { chunkAppids, fetchIsMultiplayer, fetchOwnedGames, resolveSteamId } from "./steam-api";
+  import { chunkAppids, fetchOwnedGames, headerUrl, resolveSteamId } from "./steam-api";
+  import { games, wantGames } from "./games.svelte";
 
   interface Props {
     card: Message;
@@ -29,7 +34,8 @@
   let spinningSend = $state(false);
   let error = $state<string | null>(null);
   /** appid -> name, from libraries fetched on THIS device. Every common game
-   *  is in your own library by definition, so linking once names them all. */
+   *  is in your own library by definition, so this names them even where the
+   *  lookup in games.svelte.ts cannot. */
   let names = $state<Record<string, string>>({});
 
   const NAMES_KEY = "steam-names";
@@ -40,121 +46,50 @@
   });
 
   const common = $derived(commonGames(roulette));
-
-  /** appid -> is-multiplayer, resolved lazily once a common set exists. */
-  let mpFlags = $state<Record<string, boolean>>({});
-  let mpChecked = $state(0);
-  let mpBusy = $state(false);
   let multiplayerOnly = $state(true);
 
-  const MP_KEY = "mp-flags";
+  // Names, pictures and multiplayer for the games you share. Everyone looks
+  // them up, linked or not: whoever only watches still sees the games.
   $effect(() => {
-    void host.storage.get(MP_KEY).then((v) => {
-      if (v && typeof v === "object")
-        mpFlags = { ...(v as Record<string, boolean>), ...mpFlags };
-    });
+    const ids =
+      roulette.winnerAppid !== null && !common.length ? [roulette.winnerAppid] : common;
+    if (ids.length) untrack(() => void wantGames(host, ids));
   });
 
-  /** Plain let ON PURPOSE: the trickle effect reads mpBusy, which it also
-   *  writes - so a failed fetch that reset mpBusy re-ran the effect
-   *  IMMEDIATELY, retried the same appid, got 429 again, and hammered the
-   *  proxy in a tight loop forever. One failure now parks the trickle for
-   *  the rest of this mount; the next page load resumes where the
-   *  persisted cache left off. */
-  let mpStopped = false;
-
-  // Resolve multiplayer flags for the common set, cached forever per app.
-  // Paced UNDER the relay's /plugin-proxy limit of 10 req/min per IP - the
-  // old 350ms (~170/min) guaranteed 429s from our own relay after ten apps.
-  $effect(() => {
-    const ids = common;
-    if (mpStopped || !multiplayerOnly || ids.length === 0 || roulette.spun || mpBusy)
-      return;
-    const missing = ids.filter((id) => !(String(id) in mpFlags));
-    if (missing.length === 0) return;
-    mpBusy = true;
-    void (async () => {
-      for (const id of missing) {
-        let flag: boolean;
-        try {
-          flag = await fetchIsMultiplayer(id);
-        } catch {
-          mpStopped = true; // unconfigured host or rate limited: park it
-          break;
-        }
-        // Persist EVERY flag as it lands. The whole backlog takes minutes
-        // at this pace, and saving only at the end meant any reload or
-        // room switch threw the progress away - every visit refetched the
-        // same games from scratch, forever.
-        mpFlags = { ...mpFlags, [String(id)]: flag };
-        void host.storage.set(MP_KEY, mpFlags);
-        mpChecked += 1;
-        await new Promise((r) => setTimeout(r, 7000));
-      }
-      mpBusy = false;
-    })();
-  });
-
-  const mpKnown = $derived(common.filter((id) => String(id) in mpFlags));
-  const mpPool = $derived(common.filter((id) => mpFlags[String(id)] === true));
-  const pool = $derived(
-    multiplayerOnly && mpPool.length > 0 ? mpPool : common
+  const isMultiplayer = (appid: number) => games.info[String(appid)]?.multiplayer;
+  const pool = $derived(spinPool(common, multiplayerOnly, isMultiplayer));
+  const multiplayerCount = $derived(common.filter((id) => isMultiplayer(id)).length);
+  /** The filter is on, everything is looked up, and it matched nothing. */
+  const noneMultiplayer = $derived(
+    multiplayerOnly && common.every((id) => isMultiplayer(id) === false)
   );
-  const linkedMembers = $derived(
-    [...roulette.libraries.values()].map((lib) => ({
+  const members = $derived(
+    [...roulette.libraries].map(([did, lib]) => ({
+      did,
       name: lib.name,
-      done: isComplete(lib),
-      count: isComplete(lib)
-        ? [...lib.parts.values()].reduce((n, p) => n + p.length, 0)
-        : null,
+      count: isComplete(lib) ? appidsOf(lib).size : null,
     }))
   );
-  const iLinked = $derived(roulette.libraries.has(host.selfDid()));
+  const linkedCount = $derived(members.filter((m) => m.count !== null).length);
+  const selfDid = $derived(host.selfDid());
+  const iLinked = $derived(roulette.libraries.has(selfDid));
 
-  // Slot-machine highlight easing onto the (already deterministic) winner.
-  // Rolls over the pool the spin ACTUALLY drew from (roulette.pool, e.g. the
-  // multiplayer-only subset), not the full common set.
-  const rollPool = $derived(roulette.pool.length >= 2 ? roulette.pool : common);
-  const rollWindow = $derived(rollWindow_(rollPool, rollIndex));
+  // The reel rolls over the pool the spin ACTUALLY drew from, onto the
+  // already decided winner.
   let rolling = $state(false);
-  let rollIndex = $state(0);
   let sawUnspun = false;
-  /** Plain let ON PURPOSE: the animation effect reads $state it also writes
-   *  (rolling), so it re-runs when the roll ends - guarding the restart with
-   *  reactive state re-triggered the roll forever, and only a refresh
-   *  (fresh mount, sawUnspun false) ever showed the winner. */
-  let animPlayed = false;
-  const reducedMotion =
-    typeof matchMedia !== "undefined" &&
-    matchMedia("(prefers-reduced-motion: reduce)").matches;
-
   $effect(() => {
     if (!roulette.spun || roulette.winnerAppid === null) {
       sawUnspun = true;
-      animPlayed = false;
+      rolling = false;
       return;
     }
-    if (animPlayed || !sawUnspun || reducedMotion || rollPool.length < 2) return;
-    const target = rollPool.indexOf(roulette.winnerAppid);
-    if (target === -1) return;
-    animPlayed = true;
-    rolling = true;
-    // Fixed duration, NOT steps-per-game: two laps over a real common set
-    // (hundreds of games) took minutes, which read as "the spin never
-    // stops" and everyone refreshed to see the saved winner.
-    const DURATION = 3000;
-    const start = performance.now();
-    const tick = () => {
-      const t = (performance.now() - start) / DURATION;
-      if (t >= 1) {
-        rollIndex = target;
-        rolling = false;
-        return;
-      }
-      rollIndex = (rollIndex + 1) % rollPool.length;
-      setTimeout(tick, 40 + t * 180);
-    };
-    tick();
+    // Only for who was here to see it spin: a card opened later shows the
+    // winner straight away.
+    if (!sawUnspun) return;
+    sawUnspun = false;
+    rolling =
+      roulette.pool.length > 1 && !matchMedia("(prefers-reduced-motion: reduce)").matches;
   });
 
   async function link() {
@@ -197,15 +132,14 @@
     spinningSend = true;
     spinError = null;
     try {
-      // Only a real multiplayer subset rides the wire: the reducer's
-      // no-pool fallback IS the full common set, and a big shared library
-      // serialized into the update blows the host's 4KB cap. A too-big
-      // subset is thinned with sampleSpinPool - every client folds the
-      // pool that was SENT, so a sender-side sample stays deterministic.
-      const filtered = multiplayerOnly && mpPool.length > 0;
+      // Only a real subset rides the wire: the reducer's no-pool fallback IS
+      // the full common set, and a big shared library serialized into the
+      // update blows the host's 4KB cap. A too-big subset is thinned with
+      // sampleSpinPool - every client folds the pool that was SENT, so a
+      // sender-side sample stays deterministic.
       await host.sendUpdate(
         card.id,
-        filtered
+        pool.length < common.length
           ? { action: "spin", pool: sampleSpinPool(pool) }
           : { action: "spin" }
       );
@@ -214,6 +148,15 @@
       spinError = "Spin failed to send - try again.";
     } finally {
       spinningSend = false;
+    }
+  }
+
+  async function unlink() {
+    try {
+      await host.sendUpdate(card.id, { action: "unlink" });
+    } catch (err) {
+      console.error("[steam-roulette] unlink failed:", err);
+      host.showError?.("Your library is still linked. Try again.");
     }
   }
 
@@ -233,138 +176,219 @@
   }
 
   function nameFor(appid: number): string {
-    return names[String(appid)] ?? `App ${appid}`;
+    return (
+      games.info[String(appid)]?.name || names[String(appid)] || `Steam game ${appid}`
+    );
   }
 </script>
 
-<!-- w-full: the host frame sets the default card size. -->
-<div class="flex w-full flex-col gap-3 font-mono">
-  <div class="text-sm font-semibold">Steam roulette</div>
+{#snippet cover(appid: number)}
+  <!-- The name sits under the picture, for a game whose art will not load. -->
+  <span class="relative block aspect-[460/215] w-full overflow-hidden bg-muted">
+    <span
+      class="absolute inset-0 grid place-items-center overflow-hidden p-1 text-center text-[10px] leading-tight text-muted-foreground"
+      >{nameFor(appid)}</span
+    >
+    {#key games.info[String(appid)]?.art}
+      <img
+        src={headerUrl(appid, games.info[String(appid)])}
+        alt=""
+        class="absolute inset-0 size-full object-cover"
+        onerror={(event) => ((event.currentTarget as HTMLImageElement).hidden = true)}
+      />
+    {/key}
+  </span>
+{/snippet}
+
+<div
+  class="w-full max-w-md space-y-2 rounded-lg border border-border bg-card p-3 text-card-foreground"
+>
+  <div class="min-w-0">
+    {#if roulette.winnerAppid !== null && !rolling}
+      <a
+        href={`https://store.steampowered.com/app/${roulette.winnerAppid}`}
+        target="_blank"
+        rel="noopener noreferrer"
+        class="block truncate text-sm font-semibold hover:underline"
+        >{nameFor(roulette.winnerAppid)}</a
+      >
+      <p class="truncate text-xs text-muted-foreground">
+        Picked from {roulette.potSize}
+        {roulette.potSize === 1 ? "game" : "games"}, spun by {roulette.spinnerName}
+      </p>
+    {:else if rolling}
+      <p class="truncate text-sm font-semibold">{roulette.spinnerName} is spinning…</p>
+      <p class="text-xs text-muted-foreground">
+        {roulette.potSize} games in the pot
+      </p>
+    {:else}
+      <p class="text-sm font-semibold">
+        {#if common.length}{common.length}
+          {common.length === 1 ? "game" : "games"} you all own{:else if linkedCount >= 2}No
+          games in common{:else}Pick a game you all own{/if}
+      </p>
+      <p class="text-xs text-muted-foreground">
+        {#if common.length}{noneMultiplayer
+            ? "None are multiplayer, so all of them are in the pot"
+            : `${pool.length} in the pot`}{:else if linkedCount >= 2}Someone
+          has to go shopping{:else if linkedCount === 1}One more library and you can spin{:else}Link
+          two or more Steam libraries to start{/if}
+      </p>
+    {/if}
+  </div>
+
+  <!-- One frame for the pot, the reel and the winner, so a spin never moves
+       the chat. Nine covers three by three are the same shape as one. -->
+  {#if rolling && roulette.winnerAppid !== null}
+    {@const reel = reelGames(roulette.pool, roulette.winnerAppid)}
+    <div class="aspect-[460/215] overflow-hidden rounded-md bg-muted" aria-hidden="true">
+      <div
+        class="reel"
+        style="--end: {(-100 * (reel.length - 1)) / reel.length}%"
+        onanimationend={() => (rolling = false)}
+      >
+        {#each reel as appid, i (i)}{@render cover(appid)}{/each}
+      </div>
+    </div>
+  {:else if roulette.winnerAppid !== null}
+    <a
+      href={`https://store.steampowered.com/app/${roulette.winnerAppid}`}
+      target="_blank"
+      rel="noopener noreferrer"
+      aria-label="Open {nameFor(roulette.winnerAppid)} on Steam"
+      class="block overflow-hidden rounded-md">{@render cover(roulette.winnerAppid)}</a
+    >
+  {:else if common.length}
+    {@const side = pool.length >= 9 ? 3 : pool.length > 1 ? 2 : 1}
+    <div
+      class="grid aspect-[460/215] overflow-hidden rounded-md"
+      style="grid-template-columns: repeat({side}, 1fr)"
+      aria-hidden="true"
+    >
+      {#each sampleGames(pool, side * side) as appid, i (i)}{@render cover(appid)}{/each}
+    </div>
+  {/if}
+
+  {#if members.length}
+    <ul class="flex flex-wrap gap-1.5">
+      {#each members as m (m.did)}
+        <li
+          class="flex h-7 max-w-full items-center gap-1.5 rounded-md bg-muted px-2 text-xs"
+        >
+          <span class="truncate">{m.name}</span>
+          {#if m.count === null}
+            <LoaderCircle
+              class="size-3 shrink-0 animate-spin text-muted-foreground"
+              aria-label="Linking"
+            />
+          {:else}
+            <span class="shrink-0 tabular-nums text-muted-foreground"
+              >{m.count} {m.count === 1 ? "game" : "games"}</span
+            >
+          {/if}
+          {#if m.did === selfDid && !linking && !roulette.spun}
+            <Tip text="Unlink your library">
+              {#snippet children(props)}
+                <button
+                  type="button"
+                  {...props}
+                  onclick={unlink}
+                  aria-label="Unlink your library"
+                  class="-mr-1 shrink-0 cursor-pointer rounded p-0.5 text-muted-foreground hover:text-destructive"
+                  ><X class="size-3.5" /></button
+                >
+              {/snippet}
+            </Tip>
+          {/if}
+        </li>
+      {/each}
+    </ul>
+  {/if}
 
   {#if !roulette.spun}
-    <div class="flex flex-col gap-1 text-xs text-muted-foreground">
-      {#each linkedMembers as m (m.name)}
-        <div class="truncate">
-          {m.name}:
-          {#if m.done}{m.count} games{:else}linking...{/if}
-        </div>
-      {:else}
-        <div>Nobody linked a library yet.</div>
-      {/each}
-    </div>
-
     {#if !iLinked}
-      <a
-        href="https://steamcommunity.com/my"
-        target="_blank"
-        rel="noopener noreferrer"
-        class="text-xs text-primary hover:underline"
+      <form
+        class="space-y-1"
+        onsubmit={(event) => {
+          event.preventDefault();
+          void link();
+        }}
       >
-        Open my Steam profile
-      </a>
-      <p class="-mt-2 text-[10px] text-muted-foreground">
-        Copy the address it lands on and paste it below.
-      </p>
-      <div class="flex gap-1.5">
-        <input
-          bind:value={profileInput}
-          placeholder="Steam profile url or name"
-          onkeydown={(e) => {
-            if (e.key === "Enter") link();
-          }}
-          class="min-w-0 flex-1 rounded border border-border bg-background px-2 py-1 text-xs focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-        />
-        <Button size="sm" class="text-xs" onclick={link} disabled={linking}>
-          {linking ? "Linking..." : "Link"}
-        </Button>
-      </div>
-      {#if error}
-        <p class="text-xs text-destructive">{error}</p>
-      {/if}
+        <div class="flex gap-1.5">
+          <input
+            bind:value={profileInput}
+            disabled={linking}
+            placeholder="Your Steam profile link"
+            aria-label="Your Steam profile link"
+            class="h-8 min-w-0 flex-1 rounded-md border border-input bg-background px-2 text-xs"
+          />
+          <button
+            class="h-8 shrink-0 cursor-pointer rounded-md px-3 text-xs disabled:opacity-60 {common.length
+              ? 'bg-muted hover:bg-muted/70'
+              : 'bg-primary font-medium text-primary-foreground hover:bg-primary/90'}"
+            disabled={linking}>{linking ? "Linking…" : "Link"}</button
+          >
+        </div>
+        {#if error}
+          <p class="text-xs text-destructive">{error}</p>
+        {:else}
+          <p class="text-[11px] text-muted-foreground">
+            <a
+              href="https://steamcommunity.com/my"
+              target="_blank"
+              rel="noopener noreferrer"
+              class="text-primary hover:underline">Open your profile</a
+            > and copy its address. Game details must be public.
+          </p>
+        {/if}
+      </form>
     {/if}
 
-    {#if common.length > 0}
-      <div class="text-xs">
-        <span class="text-primary font-semibold">{common.length}</span>
-        games in common{#if mpKnown.length === common.length},
-          <span class="text-primary font-semibold">{mpPool.length}</span>
-          multiplayer{:else}
-          <span class="text-muted-foreground">
-            (checking multiplayer {mpKnown.length}/{common.length}...)</span
-          >{/if}
+    {#if common.length}
+      <div class="flex items-center gap-1.5">
+        <Tip text={multiplayerOnly ? "Spin over every shared game" : "Only multiplayer games"}>
+          {#snippet children(props)}
+            <button
+              type="button"
+              {...props}
+              onclick={() => (multiplayerOnly = !multiplayerOnly)}
+              aria-pressed={multiplayerOnly}
+              class="flex h-8 shrink-0 cursor-pointer items-center gap-1.5 rounded-md px-2 text-xs transition-colors {multiplayerOnly
+                ? 'bg-primary/10 text-primary hover:bg-primary/20'
+                : 'text-muted-foreground hover:bg-muted hover:text-foreground'}"
+              ><Users class="size-4" />Multiplayer
+              <span class="tabular-nums opacity-70">{multiplayerCount}</span></button
+            >
+          {/snippet}
+        </Tip>
+        <button
+          type="button"
+          class="h-8 flex-1 cursor-pointer rounded-md bg-primary px-3 text-xs font-medium text-primary-foreground hover:bg-primary/90 disabled:opacity-60"
+          disabled={spinningSend || (multiplayerOnly && games.busy)}
+          onclick={spin}
+          >{multiplayerOnly && games.busy ? "Checking games…" : "Spin"}</button
+        >
       </div>
-      <label class="flex cursor-pointer items-center gap-1.5 text-xs text-muted-foreground">
-        <input type="checkbox" bind:checked={multiplayerOnly} class="accent-current" />
-        multiplayer only{#if multiplayerOnly && mpPool.length === 0 && mpKnown.length === common.length}
-          <span class="text-destructive">(none found, spinning over all)</span>{/if}
-      </label>
-      <Button size="sm" onclick={spin} disabled={spinningSend}>
-        {spinningSend ? "Spinning..." : `Spin (${pool.length} in the pot)`}
-      </Button>
-      {#if spinError}
-        <p class="text-xs text-destructive">{spinError}</p>
-      {/if}
-    {:else if linkedMembers.filter((m) => m.done).length >= 2}
-      <div class="text-xs text-destructive">No games in common. Tragic.</div>
     {/if}
-  {:else if roulette.winnerAppid !== null}
-    {#if rolling}
-      <div class="text-xs text-muted-foreground">
-        {roulette.spinnerName} is spinning...
-      </div>
-      <!-- Keyed by position, not appid: a pool shorter than the window
-           repeats one, and duplicate keys are an error. Each row is one line
-           tall and truncates, so a long title cannot wrap and resize the
-           card mid-spin. -->
-      <div class="flex flex-col gap-0.5 text-xs">
-        {#each rollWindow as appid, i (i)}
-          <div
-            class="h-4 truncate leading-4 {i === Math.floor(ROLL_ROWS / 2)
-              ? 'text-primary font-bold'
-              : 'text-muted-foreground'}"
-          >
-            {nameFor(appid)}
-          </div>
-        {/each}
-      </div>
-    {:else}
-      <a
-        href={`https://store.steampowered.com/app/${roulette.winnerAppid}`}
-        target="_blank"
-        rel="noopener noreferrer"
-        class="block max-w-sm overflow-hidden rounded-md border border-border hover:border-primary/60 transition-colors"
-      >
-        <!-- Steam header art is 460x215. Declaring the ratio reserves the
-             space before the bytes arrive, so the card does not grow by two
-             hundred pixels a moment after it appears. Not lazy: this is the
-             thing the card exists to show, and deferring it only moves the
-             jump later. -->
-        <img
-          src={`https://cdn.cloudflare.steamstatic.com/steam/apps/${roulette.winnerAppid}/header.jpg`}
-          alt={nameFor(roulette.winnerAppid)}
-          class="aspect-[460/215] w-full bg-muted object-cover"
-        />
-      </a>
-      <a
-        href={`https://store.steampowered.com/app/${roulette.winnerAppid}`}
-        target="_blank"
-        rel="noopener noreferrer"
-        class="text-sm font-bold text-primary hover:underline"
-      >
-        {nameFor(roulette.winnerAppid)}
-      </a>
-      <div class="text-xs text-muted-foreground">
-        Spun by {roulette.spinnerName} - {roulette.potSize} games were in the pot
-      </div>
-      <Button
-        size="sm"
-        variant="outline"
-        class="text-xs"
-        onclick={respin}
-        disabled={respinSend}
-      >
-        {respinSend ? "Resetting..." : "Spin again"}
-      </Button>
-    {/if}
+    {#if spinError}<p class="text-xs text-destructive">{spinError}</p>{/if}
+  {:else}
+    <button
+      type="button"
+      class="h-8 w-full cursor-pointer rounded-md bg-muted px-3 text-xs hover:bg-muted/70 disabled:opacity-60"
+      onclick={respin}
+      disabled={rolling || respinSend}>Spin again</button
+    >
   {/if}
 </div>
+
+<style>
+  /* Fast off the mark, then slower and slower onto the last cover. */
+  .reel {
+    animation: roll 3.5s cubic-bezier(0.1, 0.7, 0.1, 1) both;
+  }
+  @keyframes roll {
+    to {
+      transform: translateY(var(--end));
+    }
+  }
+</style>
