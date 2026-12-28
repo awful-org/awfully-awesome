@@ -5,6 +5,9 @@ import {
   cropToMonoPcm,
   encodePcm16Wav,
   MAX_WAVEFORM_SAMPLES_PER_BUCKET,
+  moveClip,
+  moveEnd,
+  moveStart,
 } from "./crop";
 
 function audio(channels: number[][], sampleRate = 10): AudioBuffer {
@@ -92,5 +95,33 @@ describe("sound crop processing", () => {
     expect(view.getUint16(34, true)).toBe(16);
     expect(view.getInt16(44, true)).toBe(-32768);
     expect(view.getInt16(48, true)).toBe(32767);
+  });
+
+  it("builds peaks of one stretch of the source", () => {
+    const buffer = audio([[0.1, 0.2, 0.3, 0.4, 0.5, 0.6]]);
+    const peaks = buildWaveform(buffer, 2, 0.2, 0.4);
+    expect(peaks[0]).toBeCloseTo(0.3);
+    expect(peaks[1]).toBeCloseTo(0.4);
+  });
+
+  it("stops one end short of the other", () => {
+    const clip = { startSeconds: 1, endSeconds: 3 };
+    expect(moveStart(clip, 9, 5)).toEqual({ startSeconds: 2.75, endSeconds: 3 });
+    expect(moveStart(clip, -1, 5)).toEqual({ startSeconds: 0, endSeconds: 3 });
+    expect(moveEnd(clip, 0, 10, 5)).toEqual({ startSeconds: 1, endSeconds: 1.25 });
+    expect(moveEnd(clip, 99, 10, 20)).toEqual({ startSeconds: 1, endSeconds: 10 });
+  });
+
+  it("takes the other end along past the longest clip", () => {
+    const clip = { startSeconds: 4, endSeconds: 8 };
+    expect(moveStart(clip, 1, 5)).toEqual({ startSeconds: 1, endSeconds: 6 });
+    expect(moveEnd(clip, 10, 20, 5)).toEqual({ startSeconds: 5, endSeconds: 10 });
+  });
+
+  it("moves a clip whole and keeps it inside", () => {
+    const clip = { startSeconds: 1, endSeconds: 3 };
+    expect(moveClip(clip, 4, 0, 10)).toEqual({ startSeconds: 4, endSeconds: 6 });
+    expect(moveClip(clip, 9, 0, 10)).toEqual({ startSeconds: 8, endSeconds: 10 });
+    expect(moveClip(clip, -5, 0, 10)).toEqual({ startSeconds: 0, endSeconds: 2 });
   });
 });

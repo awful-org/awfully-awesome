@@ -1,6 +1,6 @@
 export type PreviewState = "idle" | "starting" | "playing";
 
-type PreviewAudio = Pick<HTMLAudioElement, "src" | "volume" | "onended" | "play" | "pause">;
+type PreviewAudio = Pick<HTMLAudioElement, "src" | "volume" | "currentTime" | "onended" | "play" | "pause">;
 
 function normalizeVolume(volume: number): number {
   if (!Number.isFinite(volume)) throw new Error("Preview volume must be finite");
@@ -52,6 +52,11 @@ export class CropPreviewPlayer {
   setVolume(volume: number): void {
     const normalizedVolume = normalizeVolume(volume);
     if (this.audio) this.audio.volume = normalizedVolume;
+  }
+
+  /** Seconds into the clip being played, 0 when none is. */
+  position(): number {
+    return this.audio?.currentTime ?? 0;
   }
 
   stop(): void {

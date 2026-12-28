@@ -17,9 +17,18 @@ export interface SoundRecord {
   volume: number;
   /** Emoji shown on the grid tile and the sidebar widget button. */
   emoji?: string;
+  /** The audio the clip was cut from, kept so it can be cut again. Missing on
+   * sounds saved before 1.2.0, and when the browser had no room for it. */
+  source?: Blob;
+  /** Where in `source` the clip lies, in seconds. */
+  cropStart?: number;
+  cropEnd?: number;
   createdAt: number;
   schemaVersion: 1;
 }
+
+/** A clip cut anew from its source. */
+export type NewClip = Pick<SoundRecord, "blob" | "durationMs" | "source" | "cropStart" | "cropEnd">;
 
 let dbPromise: Promise<IDBPDatabase> | null = null;
 const listeners = new Set<() => void>();
@@ -48,7 +57,29 @@ function valid(record: unknown): record is SoundRecord {
       (typeof sound.volume === "number" && Number.isFinite(sound.volume) && sound.volume >= 0 && sound.volume <= 1)) &&
     (sound.emoji === undefined ||
       (typeof sound.emoji === "string" && sound.emoji.length >= 1 && sound.emoji.length <= 16)) &&
+    (sound.source === undefined ||
+      (sound.source instanceof Blob &&
+        typeof sound.cropStart === "number" && sound.cropStart >= 0 &&
+        typeof sound.cropEnd === "number" && Number.isFinite(sound.cropEnd) && sound.cropEnd > sound.cropStart)) &&
     sound.schemaVersion === 1;
+}
+
+/** With its source if there is room for it, else the clip alone: a sound that plays beats one that can be cut again. */
+async function write(db: IDBPDatabase, record: SoundRecord): Promise<void> {
+  try {
+    await db.put(STORE, record);
+  } catch (cause) {
+    if (!record.source || (cause as DOMException | null)?.name !== "QuotaExceededError") throw cause;
+    const { source: _source, cropStart: _start, cropEnd: _end, ...clip } = record;
+    await db.put(STORE, clip);
+  }
+}
+
+/** The first empty slot, or null when the board is full. */
+export function freeSlot(sounds: Pick<SoundRecord, "slot">[]): number | null {
+  const taken = new Set(sounds.map((sound) => sound.slot));
+  for (let slot = 1; slot <= MAX_SOUNDS; slot++) if (!taken.has(slot)) return slot;
+  return null;
 }
 
 export async function listSounds(ownerDid: string): Promise<SoundRecord[]> {
@@ -65,20 +96,21 @@ export async function putSound(record: SoundRecord): Promise<void> {
   const db = await database();
   const existing = await db.get(STORE, [record.ownerDid, record.slot]);
   if (existing) throw new Error("That soundboard slot is already occupied");
-  await db.put(STORE, record);
+  await write(db, record);
   for (const listener of listeners) listener();
 }
 
 export async function updateSound(
   ownerDid: string,
   slot: number,
-  changes: { name: string; volume: number; emoji?: string }
+  changes: { name: string; volume: number; emoji?: string; clip?: NewClip }
 ): Promise<void> {
   const db = await database();
   const existing = await db.get(STORE, [ownerDid, slot]);
   if (!valid(existing) || existing.ownerDid !== ownerDid) throw new Error("Sound not found");
   const updated = {
     ...existing,
+    ...changes.clip,
     name: changes.name.trim(),
     volume: changes.volume,
     emoji: changes.emoji ?? existing.emoji,
@@ -86,7 +118,7 @@ export async function updateSound(
   if ([...updated.name].length < 1 || [...updated.name].length > 32 || !valid(updated)) {
     throw new Error("Invalid sound changes");
   }
-  await db.put(STORE, updated);
+  await write(db, updated);
   for (const listener of listeners) listener();
 }
 

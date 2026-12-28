@@ -2,6 +2,7 @@ import "fake-indexeddb/auto";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   deleteSound,
+  freeSlot,
   DEFAULT_SOUND_VOLUME,
   listSounds,
   MAX_STORED_SOUND_SECONDS,
@@ -115,5 +116,45 @@ describe("soundboard storage", () => {
       };
     });
     expect((await listSounds("did:a"))[0].volume).toBe(1);
+  });
+
+  it("keeps the source of a clip and cuts a new one from it", async () => {
+    const source = new Blob(["the whole mp3"]);
+    await putSound({ ...sound("did:a", 1), source, cropStart: 1, cropEnd: 2 });
+    const blob = new Blob(["new wav"]);
+    await updateSound("did:a", 1, {
+      name: "Recut",
+      volume: 1,
+      clip: { blob, durationMs: 3000, source, cropStart: 4, cropEnd: 7 },
+    });
+    const [saved] = await listSounds("did:a");
+    expect(saved).toMatchObject({ name: "Recut", durationMs: 3000, cropStart: 4, cropEnd: 7 });
+    expect(await saved.blob.text()).toBe("new wav");
+    expect(await saved.source!.text()).toBe("the whole mp3");
+  });
+
+  it("refuses a source with no place in it", async () => {
+    await expect(putSound({ ...sound("did:a", 1), source: new Blob(["x"]) })).rejects.toThrow("Invalid");
+    await expect(putSound({ ...sound("did:a", 1), source: new Blob(["x"]), cropStart: 2, cropEnd: 1 }))
+      .rejects.toThrow("Invalid");
+  });
+
+  it("saves the clip alone when there is no room for its source", async () => {
+    const put = IDBObjectStore.prototype.put;
+    const spy = vi.spyOn(IDBObjectStore.prototype, "put").mockImplementation(function (this: IDBObjectStore, value) {
+      if (value.source) throw new DOMException("full", "QuotaExceededError");
+      return put.call(this, value);
+    });
+    await putSound({ ...sound("did:a", 1), source: new Blob(["big"]), cropStart: 0, cropEnd: 1 });
+    spy.mockRestore();
+    const [saved] = await listSounds("did:a");
+    expect(saved.name).toBe("Sound 1");
+    expect(saved.source).toBeUndefined();
+  });
+
+  it("finds the first empty slot", () => {
+    expect(freeSlot([])).toBe(1);
+    expect(freeSlot([{ slot: 1 }, { slot: 3 }])).toBe(2);
+    expect(freeSlot(Array.from({ length: 9 }, (_, i) => ({ slot: i + 1 })))).toBeNull();
   });
 });

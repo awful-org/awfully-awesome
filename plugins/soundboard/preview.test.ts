@@ -4,6 +4,7 @@ import { CropPreviewPlayer, type PreviewState } from "./preview";
 class AudioMock {
   src = "";
   volume = 1;
+  currentTime = 0;
   onended: (() => void) | null = null;
   play: ReturnType<typeof vi.fn<() => Promise<void>>>;
   pause = vi.fn();

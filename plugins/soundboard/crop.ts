@@ -29,13 +29,55 @@ export function clampSelection(
   return { startSeconds: start, endSeconds: end };
 }
 
-export function buildWaveform(buffer: AudioBuffer, buckets: number): Float32Array {
+/** The clip's start put at a time. It stops short of the end, and past the longest clip it takes the end along. */
+export function moveStart(selection: CropSelection, seconds: number, maxClipSeconds: number): CropSelection {
+  const start = Math.max(0, Math.min(seconds, selection.endSeconds - MIN_CLIP_SECONDS));
+  return { startSeconds: start, endSeconds: Math.min(selection.endSeconds, start + maxClipSeconds) };
+}
+
+/** The clip's end put at a time, the mirror of moveStart. */
+export function moveEnd(
+  selection: CropSelection,
+  seconds: number,
+  sourceDuration: number,
+  maxClipSeconds: number,
+): CropSelection {
+  const end = Math.min(sourceDuration, Math.max(seconds, selection.startSeconds + MIN_CLIP_SECONDS));
+  return { startSeconds: Math.max(selection.startSeconds, end - maxClipSeconds), endSeconds: end };
+}
+
+/** The whole clip moved, its length kept, inside [from, to]. */
+export function moveClip(selection: CropSelection, startSeconds: number, from: number, to: number): CropSelection {
+  const length = selection.endSeconds - selection.startSeconds;
+  const start = Math.max(from, Math.min(startSeconds, to - length));
+  return { startSeconds: start, endSeconds: start + length };
+}
+
+/** A clip ready to store and play: the selected part as WAV, and its length. */
+export function renderClip(
+  buffer: AudioBuffer,
+  selection: CropSelection,
+  maxClipSeconds: number,
+): { blob: Blob; durationMs: number } {
+  const pcm = cropToMonoPcm(buffer, selection, OUTPUT_SAMPLE_RATE, maxClipSeconds);
+  return { blob: encodePcm16Wav(pcm), durationMs: Math.round((pcm.length / OUTPUT_SAMPLE_RATE) * 1000) };
+}
+
+/** Peaks of a buffer, or of the part of it between two times. */
+export function buildWaveform(
+  buffer: AudioBuffer,
+  buckets: number,
+  fromSeconds = 0,
+  toSeconds = buffer.duration,
+): Float32Array {
   const count = Math.max(1, Math.floor(buckets));
   const result = new Float32Array(count);
   const channels = Array.from({ length: buffer.numberOfChannels }, (_, i) => buffer.getChannelData(i));
+  const first = Math.max(0, Math.floor(fromSeconds * buffer.sampleRate));
+  const frames = Math.min(buffer.length, Math.ceil(toSeconds * buffer.sampleRate)) - first;
   for (let bucket = 0; bucket < count; bucket++) {
-    const from = Math.floor((bucket / count) * buffer.length);
-    const to = Math.max(from + 1, Math.floor(((bucket + 1) / count) * buffer.length));
+    const from = first + Math.floor((bucket / count) * frames);
+    const to = Math.max(from + 1, first + Math.floor(((bucket + 1) / count) * frames));
     const span = Math.max(0, Math.min(buffer.length, to) - from);
     if (span === 0) continue;
     const sampleCount = Math.min(span, MAX_WAVEFORM_SAMPLES_PER_BUCKET);
